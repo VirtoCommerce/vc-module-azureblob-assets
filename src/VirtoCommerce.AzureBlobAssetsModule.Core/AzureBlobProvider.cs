@@ -50,6 +50,9 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         /// </summary>
         private static readonly TimeSpan _userDelegationKeyRenewal = TimeSpan.FromDays(1);
 
+        // A failed renewal falls back to the cached key only while a url it signs still lasts this long
+        private static readonly TimeSpan _minimumFallbackKeyLifetime = TimeSpan.FromMinutes(5);
+
         private readonly BlobServiceClient _blobServiceClient;
         private readonly bool _signsWithUserDelegationKey;
         private UserDelegationKey _userDelegationKey;
@@ -628,8 +631,9 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         }
 
         /// <summary>
-        /// A new key, or the cached one when the request fails and the cached key has not expired yet. A url it signs
-        /// expires with the key, sooner than asked, which beats no url while Entra ID or the storage account is down.
+        /// A new key, or the cached one when the request fails and the cached key still has
+        /// <see cref="_minimumFallbackKeyLifetime"/> left. A url it signs expires with the key, sooner than asked, which
+        /// beats no url while Entra ID or the storage account is down or unreachable.
         /// </summary>
         private UserDelegationKey RenewUserDelegationKey(UserDelegationKey cachedKey, DateTimeOffset now)
         {
@@ -640,12 +644,27 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
 
                 return key;
             }
-            catch (Exception ex) when (ex is RequestFailedException or AuthenticationFailedException && cachedKey is not null && cachedKey.SignedExpiresOn > now)
+            // The clock is read again: the lock wait and the failed request with its retries can outlast the cached key
+            catch (Exception ex) when (IsKeyRequestFailure(ex) && cachedKey is not null && cachedKey.SignedExpiresOn - DateTimeOffset.UtcNow >= _minimumFallbackKeyLifetime)
             {
                 _logger.LogWarning(ex, "A new user delegation key could not be requested. Urls are signed with the current key, which expires at {UserDelegationKeyExpiresOn}", cachedKey.SignedExpiresOn);
 
                 return cachedKey;
             }
+        }
+
+        // The storage account or Entra ID answered with an error or could not be reached. Once more than one attempt
+        // has failed, Azure.Core's retry policy throws an AggregateException of them, which is how a DNS failure, a
+        // refused connection or a timeout arrives.
+        private static bool IsKeyRequestFailure(Exception ex)
+        {
+            return ex switch
+            {
+                RequestFailedException or AuthenticationFailedException => true,
+                AggregateException aggregate => aggregate.InnerExceptions.Count > 0
+                    && aggregate.InnerExceptions.All(x => x is RequestFailedException or AuthenticationFailedException),
+                _ => false,
+            };
         }
 
         protected virtual UserDelegationKey RequestUserDelegationKey(DateTimeOffset expiresOn)

@@ -257,6 +257,54 @@ public class AzureBlobServicePrincipalTests
     }
 
     [Fact]
+    public void GenerateSasUrl_ServicePrincipalRenewalFailsWithAKeyMinutesFromExpiry_Throws()
+    {
+        var provider = new FakeKeyProvider { KeyLifetime = TimeSpan.FromMinutes(1) };
+        provider.GenerateSasUrl(BlobUrl, TimeSpan.FromSeconds(30));
+        provider.Failure = new RequestFailedException(503, "Server busy", "ServerBusy", null);
+
+        Assert.Throws<RequestFailedException>(() => provider.GenerateSasUrl(BlobUrl, TimeSpan.FromHours(1)));
+    }
+
+    [Fact]
+    public void GenerateSasUrl_ServicePrincipalKeyRunsShortDuringAFailingRenewal_Throws()
+    {
+        //Enough left when the renewal starts, short of five minutes once the failing request returns
+        var provider = new FakeKeyProvider { KeyLifetime = TimeSpan.FromMinutes(5).Add(TimeSpan.FromMilliseconds(500)) };
+        provider.GenerateSasUrl(BlobUrl, TimeSpan.FromMinutes(1));
+        provider.Failure = new RequestFailedException(503, "Server busy", "ServerBusy", null);
+        provider.RequestDuration = TimeSpan.FromSeconds(1);
+
+        Assert.Throws<RequestFailedException>(() => provider.GenerateSasUrl(BlobUrl, TimeSpan.FromHours(1)));
+    }
+
+    [Fact]
+    public void GenerateSasUrl_ServicePrincipalRenewalUnreachableAfterRetries_SignsWithTheCachedKey()
+    {
+        var provider = new FakeKeyProvider { KeyLifetime = TimeSpan.FromDays(4) };
+        provider.GenerateSasUrl(BlobUrl, TimeSpan.FromHours(1));
+        //What Azure.Core's retry policy throws when every attempt fails in transport
+        provider.Failure = new AggregateException(
+            "Retry failed after 2 tries.",
+            new RequestFailedException("No such host is known."),
+            new RequestFailedException("No such host is known."));
+
+        var signedUrl = provider.GenerateSasUrl(BlobUrl, TimeSpan.FromDays(6));
+
+        Assert.InRange(new BlobUriBuilder(new Uri(signedUrl)).Sas.ExpiresOn, DateTimeOffset.UtcNow.AddDays(4).AddMinutes(-1), DateTimeOffset.UtcNow.AddDays(4).AddMinutes(1));
+    }
+
+    [Fact]
+    public void GenerateSasUrl_ServicePrincipalRenewalFailsWithAnotherError_Throws()
+    {
+        var provider = new FakeKeyProvider { KeyLifetime = TimeSpan.FromDays(4) };
+        provider.GenerateSasUrl(BlobUrl, TimeSpan.FromHours(1));
+        provider.Failure = new AggregateException(new RequestFailedException("No such host is known."), new InvalidOperationException("A bug"));
+
+        Assert.Throws<AggregateException>(() => provider.GenerateSasUrl(BlobUrl, TimeSpan.FromDays(6)));
+    }
+
+    [Fact]
     public async Task GetTagsAsync_BlobWithoutTags_IsEmptyWithoutAskingForThem()
     {
         var blob = new Mock<BlobBaseClient>();
