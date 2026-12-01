@@ -653,18 +653,22 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             }
         }
 
-        // The storage account or Entra ID answered with an error or could not be reached. Once more than one attempt
-        // has failed, Azure.Core's retry policy throws an AggregateException of them, which is how a DNS failure, a
-        // refused connection or a timeout arrives.
+        // The storage account or Entra ID answered with an error, or could not be reached. Azure.Core reports a DNS
+        // failure or a refused connection as a RequestFailedException with status 0, a connection dropped while the
+        // response is read as an IOException, and a timeout as an OperationCanceledException, which Azure.Identity
+        // does not wrap either. The request passes no cancellation token, so there a cancellation is the transport's
+        // timeout. Once more than one attempt has thrown, the retry policy throws an AggregateException of them. The
+        // types are what is checked: an override of RequestUserDelegationKey that throws one of them falls back too.
         private static bool IsKeyRequestFailure(Exception ex)
         {
-            return ex switch
+            if (ex is AggregateException aggregate)
             {
-                RequestFailedException or AuthenticationFailedException => true,
-                AggregateException aggregate => aggregate.InnerExceptions.Count > 0
-                    && aggregate.InnerExceptions.All(x => x is RequestFailedException or AuthenticationFailedException),
-                _ => false,
-            };
+                var innerExceptions = aggregate.Flatten().InnerExceptions;
+
+                return innerExceptions.Count > 0 && innerExceptions.All(IsKeyRequestFailure);
+            }
+
+            return ex is RequestFailedException or AuthenticationFailedException or IOException or OperationCanceledException;
         }
 
         protected virtual UserDelegationKey RequestUserDelegationKey(DateTimeOffset expiresOn)

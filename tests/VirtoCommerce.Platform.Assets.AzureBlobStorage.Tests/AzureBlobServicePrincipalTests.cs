@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -278,19 +279,24 @@ public class AzureBlobServicePrincipalTests
         Assert.Throws<RequestFailedException>(() => provider.GenerateSasUrl(BlobUrl, TimeSpan.FromHours(1)));
     }
 
-    [Fact]
-    public void GenerateSasUrl_ServicePrincipalRenewalUnreachableAfterRetries_SignsWithTheCachedKey()
+    [Theory]
+    [InlineData("unreachable")]
+    [InlineData("timeout")]
+    [InlineData("timeout and unreachable")]
+    [InlineData("connection dropped")]
+    [InlineData("timeout once")]
+    [InlineData("connection dropped once")]
+    [InlineData("Entra ID timeout")]
+    public void GenerateSasUrl_ServicePrincipalRenewalUnreachable_SignsWithTheCachedKey(string transportFailure)
     {
         var provider = new FakeKeyProvider { KeyLifetime = TimeSpan.FromDays(4) };
         provider.GenerateSasUrl(BlobUrl, TimeSpan.FromHours(1));
-        //What Azure.Core's retry policy throws when every attempt fails in transport
-        provider.Failure = new AggregateException(
-            "Retry failed after 2 tries.",
-            new RequestFailedException("No such host is known."),
-            new RequestFailedException("No such host is known."));
+        provider.Failure = CreateTransportFailure(transportFailure);
 
         var signedUrl = provider.GenerateSasUrl(BlobUrl, TimeSpan.FromDays(6));
 
+        //The renewal was attempted, and the url expires with the cached key
+        Assert.Equal(2, provider.KeyRequests);
         Assert.InRange(new BlobUriBuilder(new Uri(signedUrl)).Sas.ExpiresOn, DateTimeOffset.UtcNow.AddDays(4).AddMinutes(-1), DateTimeOffset.UtcNow.AddDays(4).AddMinutes(1));
     }
 
@@ -374,6 +380,31 @@ public class AzureBlobServicePrincipalTests
 
         Assert.Equal(("mycontainer", blobName), (accountKeyUrl.BlobContainerName, accountKeyUrl.BlobName));
         Assert.Equal(("mycontainer", blobName), (servicePrincipalUrl.BlobContainerName, servicePrincipalUrl.BlobName));
+    }
+
+    //What Azure.Core 1.53 throws when the request does not get an answer: the retry policy aggregates the attempts
+    //that threw, or rethrows the only one. A timeout is a TaskCanceledException, from the storage pipeline and from
+    //Azure.Identity alike, and a connection dropped while the response is read an IOException.
+    private static Exception CreateTransportFailure(string transportFailure)
+    {
+        return transportFailure switch
+        {
+            "unreachable" => new AggregateException("Retry failed after 2 tries.",
+                new RequestFailedException("No such host is known."), new RequestFailedException("No such host is known.")),
+            "timeout" => new AggregateException("Retry failed after 2 tries.",
+                new TaskCanceledException("The operation was cancelled because it exceeded the configured timeout of 0:01:40."),
+                new TaskCanceledException("The operation was cancelled because it exceeded the configured timeout of 0:01:40.")),
+            "timeout and unreachable" => new AggregateException("Retry failed after 2 tries.",
+                new TaskCanceledException("The operation was cancelled because it exceeded the configured timeout of 0:01:40."),
+                new RequestFailedException("No connection could be made because the target machine actively refused it.")),
+            "connection dropped" => new AggregateException("Retry failed after 2 tries.",
+                new IOException("Unable to read data from the transport connection."), new IOException("Unable to read data from the transport connection.")),
+            "timeout once" => new TaskCanceledException("The operation was cancelled because it exceeded the configured timeout of 0:01:40."),
+            "connection dropped once" => new IOException("Unable to read data from the transport connection."),
+            "Entra ID timeout" => new AggregateException("Retry failed after 2 tries.",
+                new AggregateException(new OperationCanceledException()), new OperationCanceledException()),
+            _ => throw new ArgumentOutOfRangeException(nameof(transportFailure)),
+        };
     }
 
     /// <summary>
