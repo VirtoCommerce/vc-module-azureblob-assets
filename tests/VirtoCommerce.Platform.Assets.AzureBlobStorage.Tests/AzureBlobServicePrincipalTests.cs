@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -9,6 +10,7 @@ using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Models;
 using Azure.Storage.Blobs.Specialized;
 using Azure.Storage.Sas;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Moq;
 using VirtoCommerce.AssetsModule.Core.Services;
@@ -77,6 +79,19 @@ public class AzureBlobServicePrincipalTests
         var error = Assert.Throws<ArgumentException>(() => AzureBlobConnectionString.CreateServiceClient(connectionString));
 
         Assert.DoesNotContain(ClientSecret, error.Message);
+    }
+
+    [Fact]
+    public void Constructor_SasConnection_LogsTheServiceUriWithoutTheToken()
+    {
+        // The SDK appends the token of a SAS connection string to the service client's Uri
+        var logger = new CapturingLogger();
+
+        _ = new AzureBlobProvider(CreateOptions(SasConnectionString), Mock.Of<IFileExtensionService>(), null, logger);
+
+        var message = Assert.Single(logger.Messages);
+        Assert.Contains("BlobServiceUri='https://myaccount.blob.core.windows.net/'", message);
+        Assert.DoesNotContain("sig=", message);
     }
 
     [Fact]
@@ -434,6 +449,27 @@ public class AzureBlobServicePrincipalTests
     private static IOptions<AzureBlobOptions> CreateOptions(string connectionString)
     {
         return Options.Create(new AzureBlobOptions { ConnectionString = connectionString });
+    }
+
+    private sealed class CapturingLogger : ILogger<AzureBlobProvider>
+    {
+        public List<string> Messages { get; } = [];
+
+        public IDisposable BeginScope<TState>(TState state)
+            where TState : notnull
+        {
+            return null;
+        }
+
+        public bool IsEnabled(LogLevel logLevel)
+        {
+            return true;
+        }
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception exception, Func<TState, Exception, string> formatter)
+        {
+            Messages.Add(formatter(state, exception));
+        }
     }
 
     private sealed class FakeKeyProvider() : AzureBlobProvider(CreateOptions(ServicePrincipalConnectionString), Mock.Of<IFileExtensionService>(), null)

@@ -84,9 +84,11 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             _fileExtensionService = fileExtensionService;
             _eventPublisher = eventPublisher;
 
+            // Without the query: the SDK appends the token of a SAS connection string to the service client's Uri, and
+            // to every container and blob client's Uri built from it
             _logger.LogInformation(
                 "AzureBlobProvider initialized. BlobServiceUri='{BlobServiceUri}', PublicUrlConfigured='{PublicUrlValue}', PublicBaseUri='{PublicBaseUri}', AllowBlobPublicAccess={AllowBlobPublicAccess}",
-                _blobServiceClient.Uri,
+                _blobServiceClient.Uri.GetLeftPart(UriPartial.Path),
                 string.IsNullOrWhiteSpace(options.Value.PublicUrl) ? "(empty)" : options.Value.PublicUrl,
                 _publicBaseUri?.ToString() ?? "(null - falls back to blob service Uri)",
                 _allowBlobPublicAccess);
@@ -329,12 +331,13 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
                 {
                     var internalBaseUri = container.Uri; // absoluteUri is escaped already
                     var publicBaseUri = GetAbsoluteUri(GetPublicBaseUri(), container.Name + Delimiter);
+                    // Without the query, as at initialization; the public base carries the service's when no public url is set
                     _logger.LogDebug(
                         "SearchAsync: folderUrl='{FolderUrl}', container='{Container}', internalBaseUri='{InternalBaseUri}', publicBaseUri='{PublicBaseUri}', publicUrlConfigured={PublicUrlConfigured}",
                         folderUrl,
                         container.Name,
-                        internalBaseUri,
-                        publicBaseUri,
+                        internalBaseUri.GetLeftPart(UriPartial.Path),
+                        publicBaseUri.GetLeftPart(UriPartial.Path),
                         _publicBaseUri != null);
                     var prefix = GetDirectoryPathFromUrl(folderUrl);
                     if (!string.IsNullOrEmpty(keyword))
