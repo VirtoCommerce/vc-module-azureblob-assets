@@ -2,10 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Web;
+using Azure;
+using Azure.Identity;
 using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Models;
 using Azure.Storage.Blobs.Specialized;
@@ -33,7 +35,28 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         public const string ProviderName = "AzureBlobStorage";
         public const string BlobCacheControlPropertyValue = "public, max-age=604800";
         private const string Delimiter = "/";
+
+        /// <summary>
+        /// The longest a url signed by a service principal can be asked for, and how long a requested user delegation
+        /// key lasts. A day short of the seven-day limit: the storage account refuses a key that ends past seven days
+        /// by its own clock, and the server's clock may run ahead of it. A url still expires with the key that signs
+        /// it, so a six-day url signed with a key some hours old lasts that much less.
+        /// </summary>
+        public static readonly TimeSpan MaxUserDelegationSasLifetime = TimeSpan.FromDays(6);
+
+        /// <summary>
+        /// How old a key may grow before a url asking to outlive it gets a new one. So a long url requests a key at
+        /// most once a day, not once per url.
+        /// </summary>
+        private static readonly TimeSpan _userDelegationKeyRenewal = TimeSpan.FromDays(1);
+
+        // A failed renewal falls back to the cached key only while a url it signs still lasts this long
+        private static readonly TimeSpan _minimumFallbackKeyLifetime = TimeSpan.FromMinutes(5);
+
         private readonly BlobServiceClient _blobServiceClient;
+        private readonly bool _signsWithUserDelegationKey;
+        private UserDelegationKey _userDelegationKey;
+        private readonly object _userDelegationKeyLock = new();
         private readonly Uri _publicBaseUri;
         private readonly bool _allowBlobPublicAccess;
         private readonly IFileExtensionService _fileExtensionService;
@@ -54,16 +77,18 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             IEventPublisher eventPublisher,
             ILogger<AzureBlobProvider> logger)
         {
-            _blobServiceClient = new BlobServiceClient(options.Value.ConnectionString);
+            _blobServiceClient = AzureBlobConnectionString.CreateServiceClient(options.Value.ConnectionString, out _signsWithUserDelegationKey);
             _logger = logger ?? NullLogger<AzureBlobProvider>.Instance;
             _publicBaseUri = NormalizePublicUrl(options.Value.PublicUrl, _blobServiceClient.Uri.Scheme);
             _allowBlobPublicAccess = options.Value.AllowBlobPublicAccess;
             _fileExtensionService = fileExtensionService;
             _eventPublisher = eventPublisher;
 
+            // Without the query: the SDK appends the token of a SAS connection string to the service client's Uri, and
+            // to every container and blob client's Uri built from it
             _logger.LogInformation(
                 "AzureBlobProvider initialized. BlobServiceUri='{BlobServiceUri}', PublicUrlConfigured='{PublicUrlValue}', PublicBaseUri='{PublicBaseUri}', AllowBlobPublicAccess={AllowBlobPublicAccess}",
-                _blobServiceClient.Uri,
+                _blobServiceClient.Uri.GetLeftPart(UriPartial.Path),
                 string.IsNullOrWhiteSpace(options.Value.PublicUrl) ? "(empty)" : options.Value.PublicUrl,
                 _publicBaseUri?.ToString() ?? "(null - falls back to blob service Uri)",
                 _allowBlobPublicAccess);
@@ -120,8 +145,8 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             {
                 var blob = GetBlockBlobClient(blobUrl);
                 var props = await blob.GetPropertiesAsync();
-                var blobTagResult = await blob.GetTagsAsync();
-                result = ConvertToBlobInfo(blob, props.Value, blobTagResult.Value?.Tags);
+                var tags = await GetTagsAsync(blob, props.Value);
+                result = ConvertToBlobInfo(blob, props.Value, tags);
             }
             catch
             {
@@ -130,6 +155,32 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             }
 
             return result;
+        }
+
+        /// <summary>
+        /// The blob's tags: empty when it has none, null when the credential may not read them.
+        /// </summary>
+        /// <remarks>
+        /// Reading tags takes <c>blobs/tags/read</c>, which only Storage Blob Data Owner has among the built-in roles; a
+        /// service principal with Storage Blob Data Reader or Contributor reads the blob but is refused its tags. That
+        /// refusal must not make a readable blob look missing. Asked only when the properties count a tag, which also
+        /// saves a billed request for every untagged blob.
+        /// </remarks>
+        internal static async Task<IDictionary<string, string>> GetTagsAsync(BlobBaseClient blob, BlobProperties properties)
+        {
+            if (properties.TagCount <= 0)
+            {
+                return new Dictionary<string, string>();
+            }
+
+            try
+            {
+                return (await blob.GetTagsAsync()).Value?.Tags;
+            }
+            catch (RequestFailedException ex) when (ex.Status == (int)HttpStatusCode.Forbidden)
+            {
+                return null;
+            }
         }
 
         /// <summary>
@@ -280,12 +331,13 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
                 {
                     var internalBaseUri = container.Uri; // absoluteUri is escaped already
                     var publicBaseUri = GetAbsoluteUri(GetPublicBaseUri(), container.Name + Delimiter);
+                    // Without the query, as at initialization; the public base carries the service's when no public url is set
                     _logger.LogDebug(
                         "SearchAsync: folderUrl='{FolderUrl}', container='{Container}', internalBaseUri='{InternalBaseUri}', publicBaseUri='{PublicBaseUri}', publicUrlConfigured={PublicUrlConfigured}",
                         folderUrl,
                         container.Name,
-                        internalBaseUri,
-                        publicBaseUri,
+                        internalBaseUri.GetLeftPart(UriPartial.Path),
+                        publicBaseUri.GetLeftPart(UriPartial.Path),
                         _publicBaseUri != null);
                     var prefix = GetDirectoryPathFromUrl(folderUrl);
                     if (!string.IsNullOrEmpty(keyword))
@@ -501,8 +553,20 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
 
         #region IAzureBlobUrlResolver Members
 
+        /// <summary>
+        /// True when the connection can sign a url: it holds an account key, or it is a service principal, which signs
+        /// with a user delegation key. A shared access signature signs nothing.
+        /// </summary>
+        public virtual bool CanGenerateSasUrl => _signsWithUserDelegationKey || _blobServiceClient.CanGenerateAccountSasUri;
+
         public string GenerateSasUrl(string blobUrl, TimeSpan expiresIn)
         {
+            if (_signsWithUserDelegationKey && expiresIn > MaxUserDelegationSasLifetime)
+            {
+                throw new ArgumentOutOfRangeException(nameof(expiresIn), expiresIn,
+                    $"A url signed by a service principal is valid for {MaxUserDelegationSasLifetime.TotalDays} days at most.");
+            }
+
             var blobName = GetFilePathFromUrl(blobUrl);
             var containerName = GetContainerNameFromUrl(blobUrl);
             var blobClient = GetBlobContainerClient(blobUrl)
@@ -513,12 +577,106 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
                 BlobContainerName = containerName,
                 BlobName = blobName,
                 Resource = "b",
-                ExpiresOn = DateTimeOffset.UtcNow.Add(expiresIn)
+                ExpiresOn = DateTimeOffset.UtcNow.Add(expiresIn),
+                // A url signed for an https endpoint does not open over plain http. An http endpoint is a local
+                // emulator, which the signature must not lock out.
+                Protocol = blobClient.Uri.Scheme == Uri.UriSchemeHttps ? SasProtocol.Https : SasProtocol.HttpsAndHttp,
             };
 
             sasBuilder.SetPermissions(BlobSasPermissions.Read);
 
-            return blobClient.GenerateSasUri(sasBuilder).ToString();
+            if (!_signsWithUserDelegationKey)
+            {
+                return blobClient.GenerateSasUri(sasBuilder).ToString();
+            }
+
+            var key = GetUserDelegationKey(sasBuilder.ExpiresOn);
+
+            //A url signed by a key stops working when the key expires, so it does not claim to last longer
+            if (sasBuilder.ExpiresOn > key.SignedExpiresOn)
+            {
+                sasBuilder.ExpiresOn = key.SignedExpiresOn;
+            }
+
+            return blobClient.GenerateUserDelegationSasUri(sasBuilder, key).ToString();
+        }
+
+        /// <summary>
+        /// A user delegation key valid until the given time, or for at least five more days when the url asks for longer.
+        /// One key signs every url of this provider until then, so a page of signed urls costs one request to the
+        /// storage account rather than one per url.
+        /// </summary>
+        private UserDelegationKey GetUserDelegationKey(DateTimeOffset validUntil)
+        {
+            var now = DateTimeOffset.UtcNow;
+            var longestNeeded = now.Add(MaxUserDelegationSasLifetime - _userDelegationKeyRenewal);
+            var neededUntil = validUntil < longestNeeded ? validUntil : longestNeeded;
+
+            var key = _userDelegationKey;
+            if (key is not null && key.SignedExpiresOn >= neededUntil)
+            {
+                return key;
+            }
+
+            // The provider is a singleton: urls signed at once on a cold provider, or at the daily renewal, wait for
+            // one request instead of each making its own. A failed request is not remembered, so each waiter makes its
+            // own: signing is rare, and a remembered failure would outlast a short outage.
+            lock (_userDelegationKeyLock)
+            {
+                key = _userDelegationKey;
+                if (key is null || key.SignedExpiresOn < neededUntil)
+                {
+                    key = RenewUserDelegationKey(key, now);
+                }
+            }
+
+            return key;
+        }
+
+        /// <summary>
+        /// A new key, or the cached one when the request fails and the cached key still has
+        /// <see cref="_minimumFallbackKeyLifetime"/> left. A url it signs expires with the key, sooner than asked, which
+        /// beats no url while Entra ID or the storage account is down or unreachable.
+        /// </summary>
+        private UserDelegationKey RenewUserDelegationKey(UserDelegationKey cachedKey, DateTimeOffset now)
+        {
+            try
+            {
+                var key = RequestUserDelegationKey(now.Add(MaxUserDelegationSasLifetime));
+                _userDelegationKey = key;
+
+                return key;
+            }
+            // The clock is read again: the lock wait and the failed request with its retries can outlast the cached key
+            catch (Exception ex) when (IsKeyRequestFailure(ex) && cachedKey is not null && cachedKey.SignedExpiresOn - DateTimeOffset.UtcNow >= _minimumFallbackKeyLifetime)
+            {
+                _logger.LogWarning(ex, "A new user delegation key could not be requested. Urls are signed with the current key, which expires at {UserDelegationKeyExpiresOn}", cachedKey.SignedExpiresOn);
+
+                return cachedKey;
+            }
+        }
+
+        // The storage account or Entra ID answered with an error, or could not be reached. Azure.Core reports a DNS
+        // failure or a refused connection as a RequestFailedException with status 0, a connection dropped while the
+        // response is read as an IOException, and a timeout as an OperationCanceledException, which Azure.Identity
+        // does not wrap either. The request passes no cancellation token, so there a cancellation is the transport's
+        // timeout. Once more than one attempt has thrown, the retry policy throws an AggregateException of them. The
+        // types are what is checked: an override of RequestUserDelegationKey that throws one of them falls back too.
+        private static bool IsKeyRequestFailure(Exception ex)
+        {
+            if (ex is AggregateException aggregate)
+            {
+                var innerExceptions = aggregate.Flatten().InnerExceptions;
+
+                return innerExceptions.Count > 0 && innerExceptions.All(IsKeyRequestFailure);
+            }
+
+            return ex is RequestFailedException or AuthenticationFailedException or IOException or OperationCanceledException;
+        }
+
+        protected virtual UserDelegationKey RequestUserDelegationKey(DateTimeOffset expiresOn)
+        {
+            return _blobServiceClient.GetUserDelegationKey(startsOn: null, expiresOn: expiresOn).Value;
         }
 
         #endregion
@@ -662,13 +820,23 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         private static string GetDirectoryPathFromUrl(string url)
         {
             var result = string.Join(Delimiter, GetOutlineFromUrl(url).Skip(1).ToArray());
-            return !string.IsNullOrEmpty(result) ? HttpUtility.UrlDecode(result) + Delimiter : null;
+            return !string.IsNullOrEmpty(result) ? DecodeBlobPath(url, result) + Delimiter : null;
         }
 
         private static string GetFilePathFromUrl(string url)
         {
             var result = string.Join(Delimiter, GetOutlineFromUrl(url).Skip(1).ToArray());
-            return !string.IsNullOrEmpty(result) ? HttpUtility.UrlDecode(result) : null;
+            return !string.IsNullOrEmpty(result) ? DecodeBlobPath(url, result) : null;
+        }
+
+        /// <summary>
+        /// Decodes a blob path exactly once. The path of an absolute url is already decoded by <see cref="GetOutlineFromUrl"/>;
+        /// decoding it again turns a blob named <c>a%20b.csv</c> into <c>a b.csv</c>. A path is not form data either:
+        /// a <c>+</c> in it is a plus sign, never a space.
+        /// </summary>
+        private static string DecodeBlobPath(string url, string path)
+        {
+            return url.IsAbsoluteUrl() ? path : Uri.UnescapeDataString(path);
         }
 
         private static string GetParentUrl(Uri baseUri, string blobPrefix)
