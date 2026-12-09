@@ -386,6 +386,8 @@ public class AzureBlobServicePrincipalTests
     [InlineData("https://myaccount.blob.core.windows.net/mycontainer/folder/a+b.csv", "folder/a+b.csv")]
     [InlineData("https://myaccount.blob.core.windows.net/mycontainer/folder/a%2Bb.csv", "folder/a+b.csv")]
     [InlineData("https://myaccount.blob.core.windows.net/mycontainer/folder/a%20b.csv", "folder/a b.csv")]
+    // An absolute url with a space written out is absolute too, and its path is decoded once as well
+    [InlineData("https://myaccount.blob.core.windows.net/mycontainer/folder/a b%2520c.csv", "folder/a b%20c.csv")]
     [InlineData("/mycontainer/folder/a%20b.csv", "folder/a b.csv")]
     [InlineData("mycontainer/folder/a+b.csv", "folder/a+b.csv")]
     public void GenerateSasUrl_EscapedBlobName_SignsTheSameBlob(string blobUrl, string blobName)
