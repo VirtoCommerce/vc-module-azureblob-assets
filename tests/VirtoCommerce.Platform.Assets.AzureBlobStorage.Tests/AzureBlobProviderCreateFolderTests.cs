@@ -1,3 +1,4 @@
+using System;
 using System.Linq;
 using System.Net;
 using System.Threading.Tasks;
@@ -20,6 +21,17 @@ public class AzureBlobProviderCreateFolderTests
         { "https://cdn.example.net/", "https://cdn.example.net/container/" },
         { "https://cdn.example.net/assets", "https://cdn.example.net/assets/container" },
         { "https://cdn.example.net/assets/?sv=2024&sig=abc", "https://cdn.example.net/assets/container?sv=2024&sig=abc" },
+        // A PublicUrl (or CdnUrl) without a scheme takes the blob service's: http for the stub, https for an Azure account
+        { "cdn.example.net", "http://cdn.example.net/container" },
+    };
+
+    public static TheoryData<string, string> ForeignParentUrls => new()
+    {
+        { null, "https://other.example.net/container" },
+        { "https://cdn.example.net", "https://other.example.net/container" },
+        { "https://cdn.example.net/assets", "https://cdn.example.net/container" },
+        // The scheme is part of the match: the configured PublicUrl is https
+        { "https://cdn.example.net", "http://cdn.example.net/container" },
     };
 
     [Theory]
@@ -45,6 +57,18 @@ public class AzureBlobProviderCreateFolderTests
         await CreateFolderAsync(provider, $"{blobHost}/container");
 
         AssertKeepFileUploadedTo(storage, "/container/child/.keep");
+    }
+
+    [Theory]
+    [MemberData(nameof(ForeignParentUrls))]
+    public async Task CreateFolderAsync_WhenParentUrlIsOnNeitherBase_ThrowsWithoutRequest(string publicUrl, string parentUrl)
+    {
+        using var storage = new StubBlobService(HttpStatusCode.OK, errorCode: null);
+        var provider = CreateProvider(storage.ConnectionString, publicUrl);
+
+        await Assert.ThrowsAsync<ArgumentException>(() => provider.CreateFolderAsync(new BlobFolder { Name = "child", ParentUrl = parentUrl }));
+
+        Assert.Empty(storage.RequestLines);
     }
 
     private static async Task CreateFolderAsync(AzureBlobProvider provider, string parentUrl)
