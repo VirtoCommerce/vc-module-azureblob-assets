@@ -35,6 +35,8 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         private const string Delimiter = "/";
         private readonly BlobServiceClient _blobServiceClient;
         private readonly Uri _publicBaseUri;
+        // _publicBaseUri as a base to make urls relative to: path only, ending with a delimiter
+        private readonly Uri _publicRelativeBaseUri;
         private readonly bool _allowBlobPublicAccess;
         private readonly IFileExtensionService _fileExtensionService;
         private readonly IEventPublisher _eventPublisher;
@@ -57,6 +59,9 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             _blobServiceClient = new BlobServiceClient(options.Value.ConnectionString);
             _logger = logger ?? NullLogger<AzureBlobProvider>.Instance;
             _publicBaseUri = NormalizePublicUrl(options.Value.PublicUrl, _blobServiceClient.Uri.Scheme);
+            _publicRelativeBaseUri = _publicBaseUri is null
+                ? null
+                : new Uri(_publicBaseUri.GetLeftPart(UriPartial.Path).TrimEnd(Delimiter[0]) + Delimiter);
             _allowBlobPublicAccess = options.Value.AllowBlobPublicAccess;
             _fileExtensionService = fileExtensionService;
             _eventPublisher = eventPublisher;
@@ -344,9 +349,18 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             var path = folder.Name;
             if (!string.IsNullOrEmpty(folder.ParentUrl))
             {
-                var parentUrl = folder.ParentUrl.IsAbsoluteUrl()
-                    ? GetRelativeUrl(new Uri(folder.ParentUrl))
-                    : folder.ParentUrl;
+                var parentUrl = folder.ParentUrl;
+                if (folder.ParentUrl.IsAbsoluteUrl())
+                {
+                    var parentUri = new Uri(folder.ParentUrl);
+                    // Relative to any other base, the url would stay absolute and its scheme would be read as the container name
+                    if (FindRelativeUrlBaseUri(new Uri(parentUri.GetLeftPart(UriPartial.Path))) is null)
+                    {
+                        throw new ArgumentException($"The parent url '{folder.ParentUrl}' is neither on the blob storage nor on the configured public url.", nameof(folder));
+                    }
+
+                    parentUrl = GetRelativeUrl(parentUri);
+                }
                 path = UrlHelperExtensions.Combine(parentUrl, folder.Name);
             }
 
@@ -683,7 +697,7 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             {
                 absoluteUri = new Uri(absoluteUri.GetLeftPart(UriPartial.Path));
             }
-            var result = _blobServiceClient.Uri.MakeRelativeUri(absoluteUri).ToString();
+            var result = GetRelativeUrlBaseUri(absoluteUri).MakeRelativeUri(absoluteUri).ToString();
 
             // Ensure the relative URL starts with a delimiter
             if (!result.StartsWith(Delimiter))
@@ -692,6 +706,27 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             }
 
             return result;
+        }
+
+        private Uri GetRelativeUrlBaseUri(Uri absoluteUri)
+        {
+            return FindRelativeUrlBaseUri(absoluteUri) ?? _blobServiceClient.Uri;
+        }
+
+        /// <summary>
+        /// Returns the base an absolute url is under: the blob service uri, or the public (CDN) base, since a url the
+        /// listing built on that base comes back from the UI. Returns null when it is under neither. A url matches by
+        /// scheme, host, port and path, so one on the public host with a scheme other than the configured PublicUrl's
+        /// does not match.
+        /// </summary>
+        private Uri FindRelativeUrlBaseUri(Uri absoluteUri)
+        {
+            if (_blobServiceClient.Uri.IsBaseOf(absoluteUri))
+            {
+                return _blobServiceClient.Uri;
+            }
+
+            return _publicRelativeBaseUri?.IsBaseOf(absoluteUri) == true ? _publicRelativeBaseUri : null;
         }
 
         public static Uri GetAbsoluteUri(Uri baseUri, string inputUrl)
