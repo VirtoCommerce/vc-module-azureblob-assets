@@ -748,7 +748,7 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             {
                 absoluteUri = new Uri(absoluteUri.GetLeftPart(UriPartial.Path));
             }
-            var result = _blobServiceClient.Uri.MakeRelativeUri(absoluteUri).ToString();
+            var result = GetRelativeUrlBaseUri(absoluteUri).MakeRelativeUri(absoluteUri).ToString();
 
             // Ensure the relative URL starts with a delimiter
             if (!result.StartsWith(Delimiter))
@@ -757,6 +757,19 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             }
 
             return result;
+        }
+
+        // A url the listing built on the public (CDN) base comes back from the UI and must resolve against that base
+        private Uri GetRelativeUrlBaseUri(Uri absoluteUri)
+        {
+            if (_publicBaseUri is null || _blobServiceClient.Uri.IsBaseOf(absoluteUri))
+            {
+                return _blobServiceClient.Uri;
+            }
+
+            var publicBaseUri = new Uri(_publicBaseUri.GetLeftPart(UriPartial.Path).TrimEnd(Delimiter[0]) + Delimiter);
+
+            return publicBaseUri.IsBaseOf(absoluteUri) ? publicBaseUri : _blobServiceClient.Uri;
         }
 
         public static Uri GetAbsoluteUri(Uri baseUri, string inputUrl)

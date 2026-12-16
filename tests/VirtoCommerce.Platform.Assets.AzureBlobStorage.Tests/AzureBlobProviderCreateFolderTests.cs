@@ -1,0 +1,77 @@
+using System.Linq;
+using System.Net;
+using System.Threading.Tasks;
+using Azure;
+using Microsoft.Extensions.Options;
+using Moq;
+using VirtoCommerce.AssetsModule.Core.Assets;
+using VirtoCommerce.AssetsModule.Core.Services;
+using VirtoCommerce.AzureBlobAssetsModule.Core;
+using Xunit;
+
+namespace VirtoCommerce.AzureBlobAssetsModule.Tests;
+
+// The Admin UI sends a folder's public (CDN) Url back as ParentUrl; the subfolder must land in that container.
+public class AzureBlobProviderCreateFolderTests
+{
+    public static TheoryData<string, string> PublicParentUrls => new()
+    {
+        { "https://cdn.example.net", "https://cdn.example.net/container" },
+        { "https://cdn.example.net/", "https://cdn.example.net/container/" },
+        { "https://cdn.example.net/assets", "https://cdn.example.net/assets/container" },
+        { "https://cdn.example.net/assets/?sv=2024&sig=abc", "https://cdn.example.net/assets/container?sv=2024&sig=abc" },
+    };
+
+    [Theory]
+    [MemberData(nameof(PublicParentUrls))]
+    public async Task CreateFolderAsync_WhenParentUrlIsOnPublicUrl_CreatesFolderInParentContainer(string publicUrl, string parentUrl)
+    {
+        using var storage = new StubBlobService(HttpStatusCode.OK, errorCode: null);
+        var provider = CreateProvider(storage.ConnectionString, publicUrl);
+
+        await CreateFolderAsync(provider, parentUrl);
+
+        AssertKeepFileUploadedTo(storage, "/devstoreaccount1/container/child/.keep");
+    }
+
+    [Fact]
+    public async Task CreateFolderAsync_WhenParentUrlIsOnBlobHost_CreatesFolderInParentContainer()
+    {
+        using var storage = new StubBlobService(HttpStatusCode.OK, errorCode: null);
+        // An Azure account endpoint is host-style: no account segment in the path, and a host the SDK does not read as an IP
+        var blobHost = storage.BlobEndpoint.Replace("127.0.0.1", "localhost").Replace("/devstoreaccount1", "");
+        var provider = CreateProvider(storage.ConnectionString.Replace(storage.BlobEndpoint, blobHost), "https://cdn.example.net");
+
+        await CreateFolderAsync(provider, $"{blobHost}/container");
+
+        AssertKeepFileUploadedTo(storage, "/container/child/.keep");
+    }
+
+    private static async Task CreateFolderAsync(AzureBlobProvider provider, string parentUrl)
+    {
+        try
+        {
+            await provider.CreateFolderAsync(new BlobFolder { Name = "child", ParentUrl = parentUrl });
+        }
+        catch (RequestFailedException)
+        {
+            // The stub answers every request alike, so the upload may be refused; the request it sent is what counts
+        }
+    }
+
+    private static void AssertKeepFileUploadedTo(StubBlobService storage, string requestPath)
+    {
+        var upload = storage.RequestLines.SingleOrDefault(x => x.StartsWith("PUT "));
+
+        Assert.NotNull(upload);
+        Assert.StartsWith($"PUT {requestPath} ", upload);
+    }
+
+    private static AzureBlobProvider CreateProvider(string connectionString, string publicUrl)
+    {
+        var fileExtensionService = new Mock<IFileExtensionService>();
+        var options = new AzureBlobOptions { ConnectionString = connectionString, PublicUrl = publicUrl };
+
+        return new AzureBlobProvider(Options.Create(options), fileExtensionService.Object, eventPublisher: null);
+    }
+}
