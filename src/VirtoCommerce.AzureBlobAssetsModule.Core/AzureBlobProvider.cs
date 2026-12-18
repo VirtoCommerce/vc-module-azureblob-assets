@@ -778,7 +778,7 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             var publicAbsoluteUri = GetAbsoluteUri(publicBaseUri, urlPath);
             var internalAbsoluteUri = GetAbsoluteUri(internalBaseUri, urlPath);
 
-            folder.Name = Uri.UnescapeDataString(GetOutlineFromUrl(urlPath).Last());
+            folder.Name = Uri.UnescapeDataString(GetOutlineFromRelativeUrl(urlPath).Last());
             folder.Url = publicAbsoluteUri.AbsoluteUri;
             folder.ParentUrl = GetParentUrl(publicBaseUri, urlPath);
             folder.RelativeUrl = GetRelativeUrl(internalAbsoluteUri);
@@ -837,20 +837,45 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         /// </summary>
         /// <param name="url"></param>
         /// <returns></returns>
-        private static string[] GetOutlineFromUrl(string url)
+        private string[] GetOutlineFromUrl(string url)
         {
             ThrowIfUrlHasDotSegment(url);
 
-            var relativeUrl = url;
-            var separators = _relativeUrlSeparators;
             if (TryGetAbsoluteUri(url, out var absoluteUri))
             {
-                relativeUrl = Uri.UnescapeDataString(absoluteUri.AbsolutePath);
                 // Uri has turned a "\" written out into "/", so one here was encoded as "%5C". Azure Storage takes it
                 // as part of the blob name, and so does a relative url, which is split before it is decoded.
-                separators = _absoluteUrlSeparators;
+                return SplitOutline(Uri.UnescapeDataString(GetPathFromContainer(absoluteUri)), _absoluteUrlSeparators);
             }
 
+            return SplitOutline(url, _relativeUrlSeparators);
+        }
+
+        private static string[] GetOutlineFromRelativeUrl(string url)
+        {
+            ThrowIfUrlHasDotSegment(url);
+
+            return SplitOutline(url, _relativeUrlSeparators);
+        }
+
+        /// <summary>
+        /// The path of an absolute url from its container on. A url on a public url with a path, as the listing builds it
+        /// (<c>https://cdn.example.com/static/c/f/a.csv</c>), has the container after that path; any other url has it first.
+        /// </summary>
+        private string GetPathFromContainer(Uri absoluteUri)
+        {
+            var path = absoluteUri.AbsolutePath;
+            if (_publicRelativeBaseUri is not null && FindRelativeUrlBaseUri(absoluteUri) == _publicRelativeBaseUri)
+            {
+                // The base path ends with a delimiter, which the path keeps
+                return path[(_publicRelativeBaseUri.AbsolutePath.Length - 1)..];
+            }
+
+            return path;
+        }
+
+        private static string[] SplitOutline(string relativeUrl, char[] separators)
+        {
             var start = 0;
             var end = 0;
             if (relativeUrl.StartsWith(Delimiter))
@@ -866,12 +891,12 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             return relativeUrl.Split(separators); // name may be empty
         }
 
-        private static string GetContainerNameFromUrl(string url)
+        private string GetContainerNameFromUrl(string url)
         {
             return GetOutlineFromUrl(url).First();
         }
 
-        private static string GetDirectoryPathFromUrl(string url)
+        private string GetDirectoryPathFromUrl(string url)
         {
             var result = string.Join(Delimiter, GetOutlineFromUrl(url).Skip(1).ToArray());
             var directoryPath = !string.IsNullOrEmpty(result) ? DecodeBlobPath(url, result) : null;
@@ -880,7 +905,7 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             return directoryPath is null ? null : directoryPath + Delimiter;
         }
 
-        private static string GetFilePathFromUrl(string url)
+        private string GetFilePathFromUrl(string url)
         {
             var result = string.Join(Delimiter, GetOutlineFromUrl(url).Skip(1).ToArray());
             var filePath = !string.IsNullOrEmpty(result) ? DecodeBlobPath(url, result) : null;
@@ -988,7 +1013,7 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
 
         private static string GetParentUrl(string baseUri, string blobPrefix, string query = null)
         {
-            var segments = GetOutlineFromUrl(blobPrefix);
+            var segments = GetOutlineFromRelativeUrl(blobPrefix);
             var parentPath = string.Join(Delimiter, segments.Take(segments.Length - 1));
             var result = GetAbsoluteUri(baseUri, parentPath, query).AbsoluteUri;
 

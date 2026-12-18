@@ -15,18 +15,23 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Tests;
 
 /// <summary>
 /// A url the listing returns addresses the listed blob or folder in every operation that takes a url, in each form
-/// the Assets blade sends back: the url on the blob service, the relative url, and the url on the public (CDN) base.
+/// the Assets blade sends back: the url on the blob service, the relative url, and the url on a public (CDN) base,
+/// without a path, with one, and with one and a query.
 /// The request expected is the one the SDK itself sends for the listed name.
 /// </summary>
 public class AzureBlobProviderRoundTripTests
 {
     private const string PublicUrl = "https://cdn.example.net";
+    private const string PublicUrlWithPath = "https://cdn.example.net/static";
+    private const string PublicUrlWithPathAndQuery = "https://cdn.example.net/static?sv=2022-11-02&sig=c2ln";
 
     public enum UrlForm
     {
         Blob,
         Relative,
         Public,
+        PublicWithPath,
+        PublicWithPathAndQuery,
     }
 
     // Names a url reads otherwise ("%", "#", "?", "\", "+", a space), a name Windows splits (":"), and names a url
@@ -241,7 +246,15 @@ public class AzureBlobProviderRoundTripTests
 
     private static AzureBlobProvider CreateProvider(StubBlobService storage, UrlForm form)
     {
-        return storage.CreateProvider(hostStyle: true, publicUrl: form == UrlForm.Public ? PublicUrl : null);
+        var publicUrl = form switch
+        {
+            UrlForm.Public => PublicUrl,
+            UrlForm.PublicWithPath => PublicUrlWithPath,
+            UrlForm.PublicWithPathAndQuery => PublicUrlWithPathAndQuery,
+            _ => null,
+        };
+
+        return storage.CreateProvider(hostStyle: true, publicUrl: publicUrl);
     }
 
     private static async Task<string> ListedBlobUrlAsync(StubBlobService storage, UrlForm form)
