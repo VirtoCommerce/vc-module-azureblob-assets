@@ -280,7 +280,7 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
                 var absoluteUri = uri.AbsoluteUri;
                 var container = GetBlobContainerClient(absoluteUri);
 
-                var isFolder = string.IsNullOrEmpty(Path.GetFileName(absoluteUri));
+                var isFolder = IsFolderUrl(absoluteUri);
                 var blobSearchPrefix = isFolder
                     ? GetDirectoryPathFromUrl(absoluteUri)
                     : GetFilePathFromUrl(absoluteUri);
@@ -409,6 +409,9 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             var path = folder.Name;
             if (!string.IsNullOrEmpty(folder.ParentUrl))
             {
+                // Before Uri resolves them: "https://…/c/x/%2e%2e/%2e%2e/other" would create the folder in container "other"
+                ThrowIfUrlHasDotSegment(folder.ParentUrl);
+
                 var parentUrl = folder.ParentUrl;
                 if (TryGetAbsoluteUri(folder.ParentUrl, out var parentUri))
                 {
@@ -459,7 +462,7 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         {
             string oldPath;
             string newPath;
-            var isFolderRename = string.IsNullOrEmpty(Path.GetFileName(oldUrl));
+            var isFolderRename = IsFolderUrl(oldUrl);
 
             //if rename file
             if (!isFolderRename)
@@ -478,6 +481,17 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
                 throw new ArgumentException($"The url '{WithoutQuery(oldUrl)}' names a container, which cannot be moved or copied.", nameof(oldUrl));
             }
 
+            if (newPath is null && !isFolderRename)
+            {
+                throw new ArgumentException($"The url '{WithoutQuery(newUrl)}' names a container, which a blob cannot be moved or copied to.", nameof(newUrl));
+            }
+
+            // The blobs are listed and written in the source's container, so a destination in another one would be written there
+            if (GetContainerNameFromUrl(oldUrl) != GetContainerNameFromUrl(newUrl))
+            {
+                throw new ArgumentException($"The url '{WithoutQuery(newUrl)}' is in another container than '{WithoutQuery(oldUrl)}': a blob is moved or copied within its container.", nameof(newUrl));
+            }
+
             ValidateDestinationNotNestedInSource(oldPath, newPath);
 
             var taskList = new List<Task>();
@@ -486,6 +500,13 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
 
             await foreach (var blobItem in blobItems)
             {
+                // A file's name lists "report.csv.bak" beside "report.csv". The blobs under "report.csv/" stay, since a
+                // folder url without its "/" names its folder that way: vc-module-content copies a theme by such a url.
+                if (!isFolderRename && blobItem.Name != oldPath && !blobItem.Name.StartsWith(oldPath + Delimiter, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
                 // A listed name starts with the prefix it was listed by
                 var newBlobName = newPath + blobItem.Name[oldPath.Length..];
 
@@ -909,6 +930,17 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
                 : url;
 
             ThrowIfDotSegment(path);
+        }
+
+        /// <summary>
+        /// A folder url ends with a delimiter. The query a url listed on a SAS connection carries is not part of its path:
+        /// <c>Path.GetFileName</c> read <c>…/c/f/?sv=…&amp;sig=…</c> as a file.
+        /// </summary>
+        private static bool IsFolderUrl(string url)
+        {
+            var path = TryGetAbsoluteUri(url, out var absoluteUri) ? absoluteUri.AbsolutePath : url;
+
+            return path.EndsWith(Delimiter[0]) || path.EndsWith('\\');
         }
 
         /// <summary>
