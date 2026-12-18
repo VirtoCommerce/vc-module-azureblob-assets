@@ -16,9 +16,9 @@ using VirtoCommerce.AzureBlobAssetsModule.Core;
 namespace VirtoCommerce.AzureBlobAssetsModule.Tests;
 
 /// <summary>
-/// The answer to one request: its status, <c>x-ms-error-code</c> and an XML body, if any.
+/// The answer to one request: its status, <c>x-ms-error-code</c>, an XML body and further headers, if any.
 /// </summary>
-internal sealed record StubResponse(HttpStatusCode Status, string ErrorCode = null, string Body = null);
+internal sealed record StubResponse(HttpStatusCode Status, string ErrorCode = null, string Body = null, IReadOnlyDictionary<string, string> Headers = null);
 
 /// <summary>
 /// A blob service endpoint on the loopback interface that answers every request with one status and
@@ -193,7 +193,8 @@ internal sealed class StubBlobService : IDisposable
             var answer = _respond(requestLine);
             var body = answer.Body is null ? [] : Encoding.UTF8.GetBytes(answer.Body);
             var contentType = answer.Body is null ? null : "Content-Type: application/xml\r\n";
-            var head = $"HTTP/1.1 {(int)answer.Status} Stub\r\nx-ms-error-code: {answer.ErrorCode}\r\nx-ms-request-id: {Guid.NewGuid()}\r\nLast-Modified: {LastModified}\r\nETag: \"0x1\"\r\n{contentType}Content-Length: {body.Length}\r\nConnection: close\r\n\r\n";
+            var headers = answer.Headers is null ? null : string.Concat(answer.Headers.Select(x => $"{x.Key}: {x.Value}\r\n"));
+            var head = $"HTTP/1.1 {(int)answer.Status} Stub\r\nx-ms-error-code: {answer.ErrorCode}\r\nx-ms-request-id: {Guid.NewGuid()}\r\nLast-Modified: {LastModified}\r\nETag: \"0x1\"\r\n{contentType}{headers}Content-Length: {body.Length}\r\nConnection: close\r\n\r\n";
             await stream.WriteAsync(Encoding.ASCII.GetBytes(head));
             await stream.WriteAsync(body);
         }

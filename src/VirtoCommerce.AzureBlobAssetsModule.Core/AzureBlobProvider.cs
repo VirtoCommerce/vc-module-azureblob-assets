@@ -347,7 +347,7 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
                     // and so does a folder url listed on it, which the Assets blade sends back here.
                     _logger.LogDebug(
                         "SearchAsync: folderUrl='{FolderUrl}', container='{Container}', internalBaseUri='{InternalBaseUri}', publicBaseUri='{PublicBaseUri}', publicUrlConfigured={PublicUrlConfigured}",
-                        TryGetAbsoluteUri(folderUrl, out var folderUri) ? folderUri.GetLeftPart(UriPartial.Path) : folderUrl,
+                        WithoutQuery(folderUrl),
                         container.Name,
                         internalBaseUri.GetLeftPart(UriPartial.Path),
                         publicBaseUri.GetLeftPart(UriPartial.Path),
@@ -415,7 +415,7 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
                     // Relative to any other base, the url would stay absolute and its scheme would be read as the container name
                     if (FindRelativeUrlBaseUri(new Uri(parentUri.GetLeftPart(UriPartial.Path))) is null)
                     {
-                        throw new ArgumentException($"The parent url '{folder.ParentUrl}' is neither on the blob storage nor on the configured public url.", nameof(folder));
+                        throw new ArgumentException($"The parent url '{WithoutQuery(folder.ParentUrl)}' is neither on the blob storage nor on the configured public url.", nameof(folder));
                     }
 
                     parentUrl = GetRelativeUrl(parentUri);
@@ -475,7 +475,7 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
 
             if (oldPath is null)
             {
-                throw new ArgumentException($"The url '{oldUrl}' names a container, which cannot be moved or copied.", nameof(oldUrl));
+                throw new ArgumentException($"The url '{WithoutQuery(oldUrl)}' names a container, which cannot be moved or copied.", nameof(oldUrl));
             }
 
             ValidateDestinationNotNestedInSource(oldPath, newPath);
@@ -696,6 +696,9 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             return ex is RequestFailedException or AuthenticationFailedException or IOException or OperationCanceledException;
         }
 
+        /// <summary>
+        /// Requests a user delegation key from the storage account. An override returns a key or throws, never null.
+        /// </summary>
         protected virtual UserDelegationKey RequestUserDelegationKey(DateTimeOffset expiresOn)
         {
             return _blobServiceClient.GetUserDelegationKey(startsOn: null, expiresOn: expiresOn).Value;
@@ -909,6 +912,17 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         }
 
         /// <summary>
+        /// The url up to its query. A url listed on a SAS connection with no public url carries the connection's token
+        /// there, so a log line or an exception message shows a url without it.
+        /// </summary>
+        private static string WithoutQuery(string url)
+        {
+            var queryStart = url.IndexOf('?');
+
+            return queryStart < 0 ? url : url[..queryStart];
+        }
+
+        /// <summary>
         /// Reads an http or https url as absolute whether or not it is well-formed. <c>IsAbsoluteUrl</c> takes only a
         /// well-formed one, so a space, a "\" or a bracket written out made the url a relative path in container "https:".
         /// </summary>
@@ -927,7 +941,7 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         {
             if (path is not null && path.Split(_relativeUrlSeparators).Any(x => Uri.UnescapeDataString(x) is "." or ".."))
             {
-                throw new ArgumentException($"The blob path '{path}' has a '.' or '..' segment, which would address a different blob or container.");
+                throw new ArgumentException($"The blob path '{WithoutQuery(path)}' has a '.' or '..' segment, which would address a different blob or container.");
             }
         }
 

@@ -14,6 +14,7 @@ using Azure.Storage.Sas;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Moq;
+using VirtoCommerce.AssetsModule.Core.Assets;
 using VirtoCommerce.AssetsModule.Core.Services;
 using VirtoCommerce.AzureBlobAssetsModule.Core;
 using Xunit;
@@ -113,6 +114,67 @@ public class AzureBlobServicePrincipalTests
     }
 
     [Fact]
+    public async Task SearchAsync_RelativeFolderUrlWithAToken_LogsItWithoutTheToken()
+    {
+        using var storage = new StubBlobService(x => x.Contains("comp=list", StringComparison.Ordinal)
+            ? new StubResponse(HttpStatusCode.OK, Body: "<EnumerationResults ServiceEndpoint=\"http://localhost/\" ContainerName=\"c\"><Blobs /><NextMarker /></EnumerationResults>")
+            : new StubResponse(HttpStatusCode.OK));
+        var logger = new CapturingLogger();
+        var provider = new AzureBlobProvider(CreateOptions(storage.ConnectionString), Mock.Of<IFileExtensionService>(), null, logger);
+
+        await provider.SearchAsync("c/f/?sv=2022-11-02&sig=c2ln", keyword: null);
+
+        Assert.Contains(logger.Messages, x => x.Contains("folderUrl='c/f/'", StringComparison.Ordinal));
+        Assert.DoesNotContain(logger.Messages, x => x.Contains("sig=", StringComparison.Ordinal));
+    }
+
+    // A url listed on a SAS connection with no public url carries the token, and an exception message may reach a log
+    public static TheoryData<string, Func<AzureBlobProvider, Task>> RefusedUrlsWithAToken()
+    {
+        return new TheoryData<string, Func<AzureBlobProvider, Task>>
+        {
+            { "a container to move", x => x.MoveAsyncPublic("https://myaccount.blob.core.windows.net/c?sv=2022-11-02&sig=c2ln", "c/sub/") },
+            { "a parent url off the storage", x => x.CreateFolderAsync(new BlobFolder { Name = "new", ParentUrl = "https://elsewhere.example.com/c/f/?sv=2022-11-02&sig=c2ln" }) },
+            { "a dot segment", x => x.GetBlobInfoAsync("c/f/../a.csv?sv=2022-11-02&sig=c2ln") },
+        };
+    }
+
+    [Theory]
+    [MemberData(nameof(RefusedUrlsWithAToken))]
+    public async Task RefusedUrl_WithAToken_IsNamedWithoutTheToken(string refused, Func<AzureBlobProvider, Task> act)
+    {
+        var provider = CreateProvider(SasConnectionString);
+
+        var exception = await Assert.ThrowsAsync<ArgumentException>(() => act(provider));
+
+        Assert.False(exception.Message.Contains("sig=", StringComparison.Ordinal), refused);
+    }
+
+    [Fact]
+    public async Task GetBlobInfoAsync_TaggedBlobWhoseTagsAreRefused_ReturnsTheBlob()
+    {
+        // A Reader or Contributor principal reads the blob and its tag count, and is refused the tags
+        using var storage = new StubBlobService(x => x.Contains("comp=tags", StringComparison.Ordinal)
+            ? new StubResponse(HttpStatusCode.Forbidden, "AuthorizationPermissionMismatch")
+            : new StubResponse(HttpStatusCode.OK, Headers: new Dictionary<string, string> { ["x-ms-tag-count"] = "1" }));
+
+        var blobInfo = await storage.CreateProvider().GetBlobInfoAsync("c/f/a.csv");
+
+        Assert.Equal("a.csv", blobInfo?.Name);
+        Assert.Contains(storage.RequestLines, x => x.Contains("comp=tags", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task GetBlobInfoAsync_UntaggedBlob_AsksForNoTags()
+    {
+        using var storage = new StubBlobService(_ => new StubResponse(HttpStatusCode.OK));
+
+        await storage.CreateProvider().GetBlobInfoAsync("c/f/a.csv");
+
+        Assert.StartsWith("HEAD ", Assert.Single(storage.RequestLines));
+    }
+
+    [Fact]
     public void CanGenerateSasUrl_EachConnectionForm_IsTrueForAnAccountKeyAndAServicePrincipal()
     {
         Assert.True(CreateProvider(_accountKeyConnectionString).CanGenerateSasUrl);
@@ -136,9 +198,12 @@ public class AzureBlobServicePrincipalTests
         // The local emulator listens on plain http
         var provider = CreateProvider("UseDevelopmentStorage=true");
 
-        var signedUrl = provider.GenerateSasUrl("http://127.0.0.1:10000/devstoreaccount1/mycontainer/folder/file.csv", TimeSpan.FromDays(1));
+        var signedUrl = new BlobUriBuilder(new Uri(provider.GenerateSasUrl("mycontainer/folder/file.csv", TimeSpan.FromDays(1))));
 
-        Assert.Equal(SasProtocol.HttpsAndHttp, new BlobUriBuilder(new Uri(signedUrl)).Sas.Protocol);
+        Assert.Equal("http", signedUrl.Scheme);
+        Assert.Equal("mycontainer", signedUrl.BlobContainerName);
+        Assert.Equal("folder/file.csv", signedUrl.BlobName);
+        Assert.Equal(SasProtocol.HttpsAndHttp, signedUrl.Sas.Protocol);
     }
 
     [Fact]
