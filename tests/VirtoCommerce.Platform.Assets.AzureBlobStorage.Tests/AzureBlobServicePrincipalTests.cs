@@ -142,23 +142,29 @@ public class AzureBlobServicePrincipalTests
     }
 
     // A url listed on a SAS connection with no public url carries the token, and an exception message may reach a log
-    public static TheoryData<string, Func<AzureBlobProvider, Task>> RefusedUrlsWithAToken()
+    public static TheoryData<string> RefusedUrlsWithAToken()
     {
-        return new TheoryData<string, Func<AzureBlobProvider, Task>>
+        return new TheoryData<string>("a container to move", "a parent url off the storage", "a dot segment");
+    }
+
+    private static Func<AzureBlobProvider, Task> RefusedOperation(string refused)
+    {
+        return refused switch
         {
-            { "a container to move", x => x.MoveAsyncPublic("https://myaccount.blob.core.windows.net/c?sv=2022-11-02&sig=c2ln", "c/sub/") },
-            { "a parent url off the storage", x => x.CreateFolderAsync(new BlobFolder { Name = "new", ParentUrl = "https://elsewhere.example.com/c/f/?sv=2022-11-02&sig=c2ln" }) },
-            { "a dot segment", x => x.GetBlobInfoAsync("c/f/../a.csv?sv=2022-11-02&sig=c2ln") },
+            "a container to move" => x => x.MoveAsyncPublic("https://myaccount.blob.core.windows.net/c?sv=2022-11-02&sig=c2ln", "c/sub/"),
+            "a parent url off the storage" => x => x.CreateFolderAsync(new BlobFolder { Name = "new", ParentUrl = "https://elsewhere.example.com/c/f/?sv=2022-11-02&sig=c2ln" }),
+            "a dot segment" => x => x.GetBlobInfoAsync("c/f/../a.csv?sv=2022-11-02&sig=c2ln"),
+            _ => throw new ArgumentOutOfRangeException(nameof(refused), refused, null),
         };
     }
 
     [Theory]
     [MemberData(nameof(RefusedUrlsWithAToken))]
-    public async Task RefusedUrl_WithAToken_IsNamedWithoutTheToken(string refused, Func<AzureBlobProvider, Task> act)
+    public async Task RefusedUrl_WithAToken_IsNamedWithoutTheToken(string refused)
     {
         var provider = CreateProvider(SasConnectionString);
 
-        var exception = await Assert.ThrowsAsync<ArgumentException>(() => act(provider));
+        var exception = await Assert.ThrowsAsync<ArgumentException>(() => RefusedOperation(refused)(provider));
 
         Assert.False(exception.Message.Contains("sig=", StringComparison.Ordinal), refused);
     }

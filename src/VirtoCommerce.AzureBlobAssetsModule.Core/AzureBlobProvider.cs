@@ -458,7 +458,7 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             return MoveAsync(srcUrl, destUrl, true);
         }
 
-        protected virtual async Task MoveAsync(string oldUrl, string newUrl, bool isCopy = false)
+        protected virtual Task MoveAsync(string oldUrl, string newUrl, bool isCopy = false)
         {
             string oldPath;
             string newPath;
@@ -494,8 +494,12 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
 
             ValidateDestinationNotNestedInSource(oldPath, newPath);
 
+            return MoveListedBlobsAsync(GetBlobContainerClient(oldUrl), oldPath, newPath, isFolderRename, isCopy);
+        }
+
+        private async Task MoveListedBlobsAsync(BlobContainerClient container, string oldPath, string newPath, bool isFolderRename, bool isCopy)
+        {
             var moves = new List<(string SourceName, string TargetName)>();
-            var container = GetBlobContainerClient(oldUrl);
             var blobItems = container.GetBlobsAsync(BlobTraits.None, BlobStates.None, oldPath, CancellationToken.None);
 
             await foreach (var blobItem in blobItems)
@@ -539,7 +543,7 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         /// named <c>a%20b.csv</c> would be taken for <c>a b.csv</c>, and a target named <c>foo%2Fbar/a.csv</c> would be
         /// written to <c>foo/bar/a.csv</c>, past the nested-destination check.
         /// </remarks>
-        private async Task MoveBlob(BlobContainerClient container, string sourceName, string targetName, bool isCopy)
+        private static async Task MoveBlob(BlobContainerClient container, string sourceName, string targetName, bool isCopy)
         {
             var target = container.GetBlockBlobClient(targetName);
 
