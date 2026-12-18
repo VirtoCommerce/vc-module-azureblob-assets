@@ -46,6 +46,20 @@ public class AzureBlobProviderCreateFolderTests
         AssertKeepFileUploadedTo(storage, "/devstoreaccount1/container/child/.keep");
     }
 
+    // Uri resolves the segments, encoded ones included, so the folder would be created in container "other"
+    [Theory]
+    [InlineData("/c/x/%2e%2e/%2e%2e/other")]
+    [InlineData("/c/x/../../other")]
+    public async Task CreateFolderAsync_ParentUrlWithDotSegments_ThrowsBeforeAnyRequest(string parentPath)
+    {
+        using var storage = new StubBlobService(HttpStatusCode.OK, errorCode: null);
+        var provider = storage.CreateProvider(hostStyle: true);
+
+        await Assert.ThrowsAsync<ArgumentException>(() => provider.CreateFolderAsync(new BlobFolder { Name = "child", ParentUrl = storage.HostStyleBlobEndpoint + parentPath }));
+
+        Assert.Empty(storage.RequestLines);
+    }
+
     [Fact]
     public async Task CreateFolderAsync_WhenParentUrlIsOnBlobHost_CreatesFolderInParentContainer()
     {

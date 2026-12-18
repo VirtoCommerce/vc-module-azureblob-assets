@@ -3,6 +3,7 @@ using System.Net;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Options;
 using Moq;
+using VirtoCommerce.AssetsModule.Core.Assets;
 using VirtoCommerce.AssetsModule.Core.Services;
 using VirtoCommerce.AzureBlobAssetsModule.Core;
 using VirtoCommerce.Platform.Core.Exceptions;
@@ -61,8 +62,10 @@ public class AzureBlobProviderSecurityTests
         "/c/x/../../other/s.csv",
         "c/x/%2e%2e/%2E%2E/other/s.csv",
         "https://account.blob.core.windows.net/c/x/%2e%2e/%2e%2e/other/s.csv",
-        // The path of an absolute url is decoded twice on its way to a blob name
+        // Decoded once, the path names segments "%2e%2e", which are refused as well rather than taken as names
         "https://account.blob.core.windows.net/c/x/%252e%252e/%252e%252e/other/s.csv",
+        // The path of an absolute url is decoded before it is split, so this names container ".."
+        "https://account.blob.core.windows.net/..%2Fother/s.csv",
         // An absolute url that is not well-formed, where System.Uri turns "\" into "/"
         "https://account.blob.core.windows.net/c/x/..\\..\\other/s.csv",
         "https://account.blob.core.windows.net/c/x/../../other/my file.csv",
@@ -97,6 +100,54 @@ public class AzureBlobProviderSecurityTests
     public Task RemoveAsync_WhenUrlHasDotSegment_ThrowsBeforeAnyRequest(string url)
     {
         return AssertRefusedBeforeAnyRequest(provider => provider.RemoveAsync([url]));
+    }
+
+    // A folder url goes through GetDirectoryPathFromUrl, where a dot segment encoded twice is caught only once the path
+    // is decoded: the url as written shows %2e%2e
+    public static TheoryData<string> DotSegmentFolderUrls =>
+    [
+        "c/x/../../other/",
+        "c/x/%2e%2e/%2E%2E/other/",
+        "c/x/%252e%252e/%252e%252e/other/",
+        "https://account.blob.core.windows.net/c/x/%2e%2e/%2e%2e/other/",
+        "https://account.blob.core.windows.net/c/x/%252e%252e/%252e%252e/other/",
+    ];
+
+    [Theory]
+    [MemberData(nameof(DotSegmentFolderUrls))]
+    public Task RemoveAsync_WhenFolderUrlHasDotSegment_ThrowsBeforeAnyRequest(string url)
+    {
+        return AssertRefusedBeforeAnyRequest(provider => provider.RemoveAsync([url]));
+    }
+
+    [Theory]
+    [MemberData(nameof(DotSegmentFolderUrls))]
+    public async Task SearchAsync_WhenFolderUrlHasDotSegment_ListsNothing(string url)
+    {
+        // The container is looked up before the folder's path is read, so a request may precede the refusal
+        using var storage = new StubBlobService(HttpStatusCode.OK, errorCode: null);
+        var provider = storage.CreateProvider();
+
+        var exception = await Record.ExceptionAsync(() => provider.SearchAsync(url, keyword: null));
+
+        Assert.IsType<ArgumentException>(exception);
+        Assert.DoesNotContain(storage.RequestLines, x => x.Contains("comp=list", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("c/x/../../other")]
+    [InlineData("c/x/%2e%2e/%2E%2E/other")]
+    [InlineData("c/x/%252e%252e/%252e%252e/other")]
+    public async Task CreateFolderAsync_WhenParentUrlHasDotSegment_UploadsNothing(string parentUrl)
+    {
+        // The container is looked up before the folder's path is read, so a request may precede the refusal
+        using var storage = new StubBlobService(HttpStatusCode.OK, errorCode: null);
+        var provider = storage.CreateProvider();
+
+        var exception = await Record.ExceptionAsync(() => provider.CreateFolderAsync(new BlobFolder { ParentUrl = parentUrl, Name = "new" }));
+
+        Assert.IsType<ArgumentException>(exception);
+        Assert.DoesNotContain(storage.RequestLines, x => x.StartsWith("PUT ", StringComparison.Ordinal));
     }
 
     [Fact]

@@ -2,11 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Web;
 using Azure;
+using Azure.Identity;
 using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Models;
 using Azure.Storage.Blobs.Specialized;
@@ -36,7 +37,28 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         private const string Delimiter = "/";
         private static readonly char[] _relativeUrlSeparators = [Delimiter[0], '\\'];
         private static readonly char[] _absoluteUrlSeparators = [Delimiter[0]];
+
+        /// <summary>
+        /// The longest a url signed by a service principal can be asked for, and how long a requested user delegation
+        /// key lasts. A day short of the seven-day limit: the storage account refuses a key that ends past seven days
+        /// by its own clock, and the server's clock may run ahead of it. A url still expires with the key that signs
+        /// it, so a six-day url signed with a key some hours old lasts that much less.
+        /// </summary>
+        public static readonly TimeSpan MaxUserDelegationSasLifetime = TimeSpan.FromDays(6);
+
+        /// <summary>
+        /// How old a key may grow before a url asking to outlive it gets a new one. So a long url requests a key at
+        /// most once a day, not once per url.
+        /// </summary>
+        private static readonly TimeSpan _userDelegationKeyRenewal = TimeSpan.FromDays(1);
+
+        // A failed renewal falls back to the cached key only while a url it signs still lasts this long
+        private static readonly TimeSpan _minimumFallbackKeyLifetime = TimeSpan.FromMinutes(5);
+
         private readonly BlobServiceClient _blobServiceClient;
+        private readonly bool _signsWithUserDelegationKey;
+        private UserDelegationKey _userDelegationKey;
+        private readonly object _userDelegationKeyLock = new();
         private readonly Uri _publicBaseUri;
         // _publicBaseUri as a base to make urls relative to: path only, ending with a delimiter
         private readonly Uri _publicRelativeBaseUri;
@@ -59,7 +81,7 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             IEventPublisher eventPublisher,
             ILogger<AzureBlobProvider> logger)
         {
-            _blobServiceClient = new BlobServiceClient(options.Value.ConnectionString);
+            _blobServiceClient = AzureBlobConnectionString.CreateServiceClient(options.Value.ConnectionString, out _signsWithUserDelegationKey);
             _logger = logger ?? NullLogger<AzureBlobProvider>.Instance;
             _publicBaseUri = NormalizePublicUrl(options.Value.PublicUrl, _blobServiceClient.Uri.Scheme);
             _publicRelativeBaseUri = _publicBaseUri is null
@@ -69,11 +91,13 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             _fileExtensionService = fileExtensionService;
             _eventPublisher = eventPublisher;
 
+            // Without the query: the SDK appends the token of a SAS connection string to the service client's Uri, and
+            // to every container and blob client's Uri built from it. A public url may carry a token of its own.
             _logger.LogInformation(
                 "AzureBlobProvider initialized. BlobServiceUri='{BlobServiceUri}', PublicUrlConfigured='{PublicUrlValue}', PublicBaseUri='{PublicBaseUri}', AllowBlobPublicAccess={AllowBlobPublicAccess}",
-                _blobServiceClient.Uri,
-                string.IsNullOrWhiteSpace(options.Value.PublicUrl) ? "(empty)" : options.Value.PublicUrl,
-                _publicBaseUri?.ToString() ?? "(null - falls back to blob service Uri)",
+                _blobServiceClient.Uri.GetLeftPart(UriPartial.Path),
+                string.IsNullOrWhiteSpace(options.Value.PublicUrl) ? "(empty)" : WithoutQuery(options.Value.PublicUrl),
+                _publicBaseUri?.GetLeftPart(UriPartial.Path) ?? "(null - falls back to blob service Uri)",
                 _allowBlobPublicAccess);
         }
 
@@ -128,8 +152,8 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             {
                 var blob = GetBlockBlobClient(blobUrl);
                 var props = await blob.GetPropertiesAsync();
-                var blobTagResult = await blob.GetTagsAsync();
-                result = ConvertToBlobInfo(blob, props.Value, blobTagResult.Value?.Tags);
+                var tags = await GetTagsAsync(blob, props.Value);
+                result = ConvertToBlobInfo(blob, props.Value, tags);
             }
             catch (RequestFailedException ex) when (ex.ErrorCode == BlobErrorCode.BlobNotFound || ex.ErrorCode == BlobErrorCode.ContainerNotFound)
             {
@@ -140,6 +164,32 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             }
 
             return result;
+        }
+
+        /// <summary>
+        /// The blob's tags: empty when it has none, null when the credential may not read them.
+        /// </summary>
+        /// <remarks>
+        /// Reading tags takes <c>blobs/tags/read</c>, which only Storage Blob Data Owner has among the built-in roles; a
+        /// service principal with Storage Blob Data Reader or Contributor reads the blob but is refused its tags. That
+        /// refusal must not make a readable blob look missing. Asked only when the properties count a tag, which also
+        /// saves a billed request for every untagged blob.
+        /// </remarks>
+        internal static async Task<IDictionary<string, string>> GetTagsAsync(BlobBaseClient blob, BlobProperties properties)
+        {
+            if (properties.TagCount <= 0)
+            {
+                return new Dictionary<string, string>();
+            }
+
+            try
+            {
+                return (await blob.GetTagsAsync()).Value?.Tags;
+            }
+            catch (RequestFailedException ex) when (ex.Status == (int)HttpStatusCode.Forbidden)
+            {
+                return null;
+            }
         }
 
         /// <summary>
@@ -221,19 +271,19 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
                 return;
             }
 
-            // Every url is checked before the first delete, and before GetAbsoluteUri resolves its dot segments
+            // Every url is checked before the first delete
             Array.ForEach(urlsToDelete, ThrowIfUrlHasDotSegment);
 
             foreach (var url in urlsToDelete)
             {
-                var uri = GetAbsoluteUri(_blobServiceClient.Uri, url);
-                var absoluteUri = uri.AbsoluteUri;
-                var container = GetBlobContainerClient(absoluteUri);
+                // Read as every other operation reads it. Made absolute first, a relative url would end at a "#" or "?"
+                // that its blob name holds: "c/f/a#b.csv" would delete "f/a".
+                var container = GetBlobContainerClient(url);
 
-                var isFolder = string.IsNullOrEmpty(Path.GetFileName(absoluteUri));
+                var isFolder = IsFolderUrl(url);
                 var blobSearchPrefix = isFolder
-                    ? GetDirectoryPathFromUrl(absoluteUri)
-                    : GetFilePathFromUrl(absoluteUri);
+                    ? GetDirectoryPathFromUrl(url)
+                    : GetFilePathFromUrl(url);
 
                 if (string.IsNullOrEmpty(blobSearchPrefix))
                 {
@@ -293,12 +343,14 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
                 {
                     var internalBaseUri = container.Uri; // absoluteUri is escaped already
                     var publicBaseUri = GetAbsoluteUri(GetPublicBaseUri(), container.Name + Delimiter);
+                    // Without the query, as at initialization. The public base carries the service's when no public url is set,
+                    // and so does a folder url listed on it, which the Assets blade sends back here.
                     _logger.LogDebug(
                         "SearchAsync: folderUrl='{FolderUrl}', container='{Container}', internalBaseUri='{InternalBaseUri}', publicBaseUri='{PublicBaseUri}', publicUrlConfigured={PublicUrlConfigured}",
-                        folderUrl,
+                        WithoutQuery(folderUrl),
                         container.Name,
-                        internalBaseUri,
-                        publicBaseUri,
+                        internalBaseUri.GetLeftPart(UriPartial.Path),
+                        publicBaseUri.GetLeftPart(UriPartial.Path),
                         _publicBaseUri != null);
                     var prefix = GetDirectoryPathFromUrl(folderUrl);
                     if (!string.IsNullOrEmpty(keyword))
@@ -357,13 +409,16 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             var path = folder.Name;
             if (!string.IsNullOrEmpty(folder.ParentUrl))
             {
+                // Before Uri resolves them: "https://…/c/x/%2e%2e/%2e%2e/other" would create the folder in container "other"
+                ThrowIfUrlHasDotSegment(folder.ParentUrl);
+
                 var parentUrl = folder.ParentUrl;
                 if (TryGetAbsoluteUri(folder.ParentUrl, out var parentUri))
                 {
                     // Relative to any other base, the url would stay absolute and its scheme would be read as the container name
                     if (FindRelativeUrlBaseUri(new Uri(parentUri.GetLeftPart(UriPartial.Path))) is null)
                     {
-                        throw new ArgumentException($"The parent url '{folder.ParentUrl}' is neither on the blob storage nor on the configured public url.", nameof(folder));
+                        throw new ArgumentException($"The parent url '{WithoutQuery(folder.ParentUrl)}' is neither on the blob storage nor on the configured public url.", nameof(folder));
                     }
 
                     parentUrl = GetRelativeUrl(parentUri);
@@ -403,11 +458,11 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             return MoveAsync(srcUrl, destUrl, true);
         }
 
-        protected virtual async Task MoveAsync(string oldUrl, string newUrl, bool isCopy = false)
+        protected virtual Task MoveAsync(string oldUrl, string newUrl, bool isCopy = false)
         {
             string oldPath;
             string newPath;
-            var isFolderRename = string.IsNullOrEmpty(Path.GetFileName(oldUrl));
+            var isFolderRename = IsFolderUrl(oldUrl);
 
             //if rename file
             if (!isFolderRename)
@@ -421,50 +476,80 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
                 newPath = GetDirectoryPathFromUrl(newUrl);
             }
 
+            if (oldPath is null)
+            {
+                throw new ArgumentException($"The url '{WithoutQuery(oldUrl)}' names a container, which cannot be moved or copied.", nameof(oldUrl));
+            }
+
+            if (newPath is null && !isFolderRename)
+            {
+                throw new ArgumentException($"The url '{WithoutQuery(newUrl)}' names a container, which a blob cannot be moved or copied to.", nameof(newUrl));
+            }
+
+            // The blobs are listed and written in the source's container, so a destination in another one would be written there
+            if (GetContainerNameFromUrl(oldUrl) != GetContainerNameFromUrl(newUrl))
+            {
+                throw new ArgumentException($"The url '{WithoutQuery(newUrl)}' is in another container than '{WithoutQuery(oldUrl)}': a blob is moved or copied within its container.", nameof(newUrl));
+            }
+
             ValidateDestinationNotNestedInSource(oldPath, newPath);
 
-            var taskList = new List<Task>();
-            var container = GetBlobContainerClient(oldUrl);
+            return MoveListedBlobsAsync(GetBlobContainerClient(oldUrl), oldPath, newPath, isFolderRename, isCopy);
+        }
+
+        private async Task MoveListedBlobsAsync(BlobContainerClient container, string oldPath, string newPath, bool isFolderRename, bool isCopy)
+        {
+            var moves = new List<(string SourceName, string TargetName)>();
             var blobItems = container.GetBlobsAsync(BlobTraits.None, BlobStates.None, oldPath, CancellationToken.None);
 
             await foreach (var blobItem in blobItems)
             {
-                var blobName = UrlHelperExtensions.Combine(container.Name, blobItem.Name);
-                var newBlobName = blobName.Replace(oldPath, newPath);
+                // A file's name lists "report.csv.bak" beside "report.csv". The blobs under "report.csv/" stay, since a
+                // folder url without its "/" names its folder that way: vc-module-content copies a theme by such a url.
+                if (!isFolderRename && blobItem.Name != oldPath && !blobItem.Name.StartsWith(oldPath + Delimiter, StringComparison.Ordinal))
+                {
+                    continue;
+                }
 
-                taskList.Add(MoveBlob(container, blobName, newBlobName, isCopy));
+                // A listed name starts with the prefix it was listed by
+                moves.Add((blobItem.Name, newPath + blobItem.Name[oldPath.Length..]));
             }
 
-            await Task.WhenAll(taskList);
+            // Every blob is checked before the first copy, so a refused one does not leave the move half done
+            foreach (var (sourceName, targetName) in moves)
+            {
+                await ThrowIfCannotMove(sourceName, targetName);
+            }
+
+            await Task.WhenAll(moves.Select(x => MoveBlob(container, x.SourceName, x.TargetName, isCopy)));
+        }
+
+        private async Task ThrowIfCannotMove(string sourceName, string targetName)
+        {
+            ThrowIfDotSegment(sourceName);
+            ThrowIfDotSegment(targetName);
+
+            if (!await _fileExtensionService.IsExtensionAllowedAsync(targetName))
+            {
+                throw new PlatformException($"File extension {Path.GetExtension(targetName)} is not allowed. Please contact administrator.");
+            }
         }
 
         /// <summary>
-        /// Move blob new URL and remove old blob
+        /// Copies a blob to a new name and, unless it is a copy, deletes the source.
         /// </summary>
-        /// <param name="container"></param>
-        /// <param name="oldUrl"></param>
-        /// <param name="newUrl"></param>
-        /// <param name="isCopy"></param>
-        private async Task MoveBlob(BlobContainerClient container, string oldUrl, string newUrl, bool isCopy)
+        /// <remarks>
+        /// Takes blob names, not urls: a name is decoded already, and read as a url it would be decoded again, so a blob
+        /// named <c>a%20b.csv</c> would be taken for <c>a b.csv</c>, and a target named <c>foo%2Fbar/a.csv</c> would be
+        /// written to <c>foo/bar/a.csv</c>, past the nested-destination check.
+        /// </remarks>
+        private static async Task MoveBlob(BlobContainerClient container, string sourceName, string targetName, bool isCopy)
         {
-            var targetPath = newUrl.EndsWith(Delimiter)
-                ? GetDirectoryPathFromUrl(newUrl)
-                : GetFilePathFromUrl(newUrl);
-
-            if (!await _fileExtensionService.IsExtensionAllowedAsync(targetPath))
-            {
-                throw new PlatformException($"File extension {Path.GetExtension(targetPath)} is not allowed. Please contact administrator.");
-            }
-
-            var target = container.GetBlockBlobClient(targetPath);
+            var target = container.GetBlockBlobClient(targetName);
 
             if (!await target.ExistsAsync())
             {
-                var sourcePath = oldUrl.EndsWith(Delimiter)
-                    ? GetDirectoryPathFromUrl(oldUrl)
-                    : GetFilePathFromUrl(oldUrl);
-
-                var sourceBlob = container.GetBlockBlobClient(sourcePath);
+                var sourceBlob = container.GetBlockBlobClient(sourceName);
 
                 if (await sourceBlob.ExistsAsync())
                 {
@@ -522,8 +607,20 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
 
         #region IAzureBlobUrlResolver Members
 
+        /// <summary>
+        /// True when the connection can sign a url: it holds an account key, or it is a service principal, which signs
+        /// with a user delegation key. A shared access signature signs nothing.
+        /// </summary>
+        public virtual bool CanGenerateSasUrl => _signsWithUserDelegationKey || _blobServiceClient.CanGenerateAccountSasUri;
+
         public string GenerateSasUrl(string blobUrl, TimeSpan expiresIn)
         {
+            if (_signsWithUserDelegationKey && expiresIn > MaxUserDelegationSasLifetime)
+            {
+                throw new ArgumentOutOfRangeException(nameof(expiresIn), expiresIn,
+                    $"A url signed by a service principal is valid for {MaxUserDelegationSasLifetime.TotalDays} days at most.");
+            }
+
             var blobName = GetFilePathFromUrl(blobUrl);
             var containerName = GetContainerNameFromUrl(blobUrl);
             var blobClient = GetBlobContainerClient(blobUrl)
@@ -534,12 +631,109 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
                 BlobContainerName = containerName,
                 BlobName = blobName,
                 Resource = "b",
-                ExpiresOn = DateTimeOffset.UtcNow.Add(expiresIn)
+                ExpiresOn = DateTimeOffset.UtcNow.Add(expiresIn),
+                // A url signed for an https endpoint does not open over plain http. An http endpoint is a local
+                // emulator, which the signature must not lock out.
+                Protocol = blobClient.Uri.Scheme == Uri.UriSchemeHttps ? SasProtocol.Https : SasProtocol.HttpsAndHttp,
             };
 
             sasBuilder.SetPermissions(BlobSasPermissions.Read);
 
-            return blobClient.GenerateSasUri(sasBuilder).ToString();
+            if (!_signsWithUserDelegationKey)
+            {
+                return blobClient.GenerateSasUri(sasBuilder).ToString();
+            }
+
+            var key = GetUserDelegationKey(sasBuilder.ExpiresOn);
+
+            //A url signed by a key stops working when the key expires, so it does not claim to last longer
+            if (sasBuilder.ExpiresOn > key.SignedExpiresOn)
+            {
+                sasBuilder.ExpiresOn = key.SignedExpiresOn;
+            }
+
+            return blobClient.GenerateUserDelegationSasUri(sasBuilder, key).ToString();
+        }
+
+        /// <summary>
+        /// A user delegation key valid until the given time, or for at least five more days when the url asks for longer.
+        /// One key signs every url of this provider until then, so a page of signed urls costs one request to the
+        /// storage account rather than one per url.
+        /// </summary>
+        private UserDelegationKey GetUserDelegationKey(DateTimeOffset validUntil)
+        {
+            var now = DateTimeOffset.UtcNow;
+            var longestNeeded = now.Add(MaxUserDelegationSasLifetime - _userDelegationKeyRenewal);
+            var neededUntil = validUntil < longestNeeded ? validUntil : longestNeeded;
+
+            var key = _userDelegationKey;
+            if (key is not null && key.SignedExpiresOn >= neededUntil)
+            {
+                return key;
+            }
+
+            // The provider is a singleton: urls signed at once on a cold provider, or at the daily renewal, wait for
+            // one request instead of each making its own. A failed request is not remembered, so each waiter makes its
+            // own: signing is rare, and a remembered failure would outlast a short outage.
+            lock (_userDelegationKeyLock)
+            {
+                key = _userDelegationKey;
+                if (key is null || key.SignedExpiresOn < neededUntil)
+                {
+                    key = RenewUserDelegationKey(key, now);
+                }
+            }
+
+            return key;
+        }
+
+        /// <summary>
+        /// A new key, or the cached one when the request fails and the cached key still has
+        /// <see cref="_minimumFallbackKeyLifetime"/> left. A url it signs expires with the key, sooner than asked, which
+        /// beats no url while Entra ID or the storage account is down or unreachable.
+        /// </summary>
+        private UserDelegationKey RenewUserDelegationKey(UserDelegationKey cachedKey, DateTimeOffset now)
+        {
+            try
+            {
+                var key = RequestUserDelegationKey(now.Add(MaxUserDelegationSasLifetime));
+                _userDelegationKey = key;
+
+                return key;
+            }
+            // The clock is read again: the lock wait and the failed request with its retries can outlast the cached key
+            catch (Exception ex) when (IsKeyRequestFailure(ex) && cachedKey is not null && cachedKey.SignedExpiresOn - DateTimeOffset.UtcNow >= _minimumFallbackKeyLifetime)
+            {
+                _logger.LogWarning(ex, "A new user delegation key could not be requested. Urls are signed with the current key, which expires at {UserDelegationKeyExpiresOn}", cachedKey.SignedExpiresOn);
+
+                return cachedKey;
+            }
+        }
+
+        // The storage account or Entra ID answered with an error, or could not be reached. Azure.Core reports a DNS
+        // failure or a refused connection as a RequestFailedException with status 0, a connection dropped while the
+        // response is read as an IOException, and a timeout as an OperationCanceledException, which Azure.Identity
+        // does not wrap either. The request passes no cancellation token, so there a cancellation is the transport's
+        // timeout. Once more than one attempt has thrown, the retry policy throws an AggregateException of them. The
+        // types are what is checked: an override of RequestUserDelegationKey that throws one of them falls back too.
+        private static bool IsKeyRequestFailure(Exception ex)
+        {
+            if (ex is AggregateException aggregate)
+            {
+                var innerExceptions = aggregate.Flatten().InnerExceptions;
+
+                return innerExceptions.Count > 0 && innerExceptions.All(IsKeyRequestFailure);
+            }
+
+            return ex is RequestFailedException or AuthenticationFailedException or IOException or OperationCanceledException;
+        }
+
+        /// <summary>
+        /// Requests a user delegation key from the storage account. An override returns a key or throws, never null.
+        /// </summary>
+        protected virtual UserDelegationKey RequestUserDelegationKey(DateTimeOffset expiresOn)
+        {
+            return _blobServiceClient.GetUserDelegationKey(startsOn: null, expiresOn: expiresOn).Value;
         }
 
         #endregion
@@ -550,7 +744,7 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
 
             var relativeUrl = GetRelativeUrl(blob.Uri);
             var publicUri = GetAbsoluteUri(GetPublicBaseUri(), relativeUrl);
-            var fileName = Path.GetFileName(Uri.UnescapeDataString(blob.Name));
+            var fileName = GetBlobFileName(blob.Name);
 
             blobInfo.Url = publicUri.AbsoluteUri;
             blobInfo.RelativeUrl = relativeUrl;
@@ -567,9 +761,10 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         {
             var blobInfo = AbstractTypeFactory<BlobInfo>.TryCreateInstance();
 
-            var publicAbsoluteUri = GetAbsoluteUri(publicBaseUri, blob.Name);
-            var internalAbsoluteUri = GetAbsoluteUri(internalBaseUri, blob.Name);
-            var fileName = Path.GetFileName(Uri.UnescapeDataString(blob.Name));
+            var urlPath = EscapeBlobName(blob.Name);
+            var publicAbsoluteUri = GetListedUri(publicBaseUri, urlPath);
+            var internalAbsoluteUri = GetListedUri(internalBaseUri, urlPath);
+            var fileName = GetBlobFileName(blob.Name);
 
             blobInfo.Url = publicAbsoluteUri.AbsoluteUri;
             blobInfo.RelativeUrl = GetRelativeUrl(internalAbsoluteUri);
@@ -590,12 +785,13 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         {
             var folder = AbstractTypeFactory<BlobFolder>.TryCreateInstance();
 
-            var publicAbsoluteUri = GetAbsoluteUri(publicBaseUri, blobHierarchyItem.Prefix);
-            var internalAbsoluteUri = GetAbsoluteUri(internalBaseUri, blobHierarchyItem.Prefix);
+            var urlPath = EscapeBlobName(blobHierarchyItem.Prefix);
+            var publicAbsoluteUri = GetListedUri(publicBaseUri, urlPath);
+            var internalAbsoluteUri = GetListedUri(internalBaseUri, urlPath);
 
-            folder.Name = GetOutlineFromUrl(blobHierarchyItem.Prefix).Last();
+            folder.Name = Uri.UnescapeDataString(GetOutlineFromRelativeUrl(urlPath).Last());
             folder.Url = publicAbsoluteUri.AbsoluteUri;
-            folder.ParentUrl = GetParentUrl(publicBaseUri, blobHierarchyItem.Prefix);
+            folder.ParentUrl = GetParentUrl(publicBaseUri, urlPath);
             folder.RelativeUrl = GetRelativeUrl(internalAbsoluteUri);
             folder.ModifiedDate = folder.CreatedDate = containerProperties.LastModified.UtcDateTime;
 
@@ -652,56 +848,128 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         /// </summary>
         /// <param name="url"></param>
         /// <returns></returns>
-        private static string[] GetOutlineFromUrl(string url)
+        private string[] GetOutlineFromUrl(string url)
         {
             ThrowIfUrlHasDotSegment(url);
 
-            var relativeUrl = url;
-            var separators = _relativeUrlSeparators;
             if (TryGetAbsoluteUri(url, out var absoluteUri))
             {
-                relativeUrl = Uri.UnescapeDataString(absoluteUri.AbsolutePath);
                 // Uri has turned a "\" written out into "/", so one here was encoded as "%5C". Azure Storage takes it
                 // as part of the blob name, and so does a relative url, which is split before it is decoded.
-                separators = _absoluteUrlSeparators;
+                return SplitOutline(Uri.UnescapeDataString(GetPathFromContainer(absoluteUri)), _absoluteUrlSeparators);
             }
 
-            var start = 0;
-            var end = 0;
-            if (relativeUrl.StartsWith(Delimiter))
-            {
-                start++;
-            }
-            if (relativeUrl.EndsWith(Delimiter))
-            {
-                end++;
-            }
-            relativeUrl = relativeUrl[start..^end];
-
-            return relativeUrl.Split(separators); // name may be empty
+            return SplitOutline(url, _relativeUrlSeparators);
         }
 
-        private static string GetContainerNameFromUrl(string url)
+        private static string[] GetOutlineFromRelativeUrl(string url)
         {
-            return GetOutlineFromUrl(url).First();
+            ThrowIfUrlHasDotSegment(url);
+
+            return SplitOutline(url, _relativeUrlSeparators);
         }
 
-        private static string GetDirectoryPathFromUrl(string url)
+        /// <summary>
+        /// The path of an absolute url from its container on. A url on a public url with a path, as the listing builds it
+        /// (<c>https://cdn.example.com/static/c/f/a.csv</c>), has the container after that path; any other url has it first.
+        /// </summary>
+        private string GetPathFromContainer(Uri absoluteUri)
+        {
+            var path = absoluteUri.AbsolutePath;
+            if (_publicRelativeBaseUri is not null && FindRelativeUrlBaseUri(absoluteUri) == _publicRelativeBaseUri)
+            {
+                // The base path ends with a delimiter, which the path keeps
+                return path[(_publicRelativeBaseUri.AbsolutePath.Length - 1)..];
+            }
+
+            return path;
+        }
+
+        private static string[] SplitOutline(string relativeUrl, char[] separators)
+        {
+            var start = relativeUrl.StartsWith(Delimiter) ? 1 : 0;
+            // A relative folder url may end with a "\", which it splits at as well
+            var end = relativeUrl.Length > start && separators.Contains(relativeUrl[^1]) ? 1 : 0;
+
+            return relativeUrl[start..^end].Split(separators); // name may be empty
+        }
+
+        private string GetContainerNameFromUrl(string url)
+        {
+            var containerName = GetOutlineFromUrl(url).First();
+            // An absolute url's path is decoded before it is split: "https://account/..%2Fother/a.csv" names container ".."
+            ThrowIfDotSegment(containerName);
+
+            return containerName;
+        }
+
+        private string GetDirectoryPathFromUrl(string url)
         {
             var result = string.Join(Delimiter, GetOutlineFromUrl(url).Skip(1).ToArray());
-            var directoryPath = !string.IsNullOrEmpty(result) ? HttpUtility.UrlDecode(result) : null;
+            var directoryPath = !string.IsNullOrEmpty(result) ? DecodeBlobPath(url, result) : null;
             ThrowIfDotSegment(directoryPath);
 
             return directoryPath is null ? null : directoryPath + Delimiter;
         }
 
-        private static string GetFilePathFromUrl(string url)
+        private string GetFilePathFromUrl(string url)
         {
             var result = string.Join(Delimiter, GetOutlineFromUrl(url).Skip(1).ToArray());
-            var filePath = !string.IsNullOrEmpty(result) ? HttpUtility.UrlDecode(result) : null;
+            var filePath = !string.IsNullOrEmpty(result) ? DecodeBlobPath(url, result) : null;
             ThrowIfDotSegment(filePath);
 
             return filePath;
+        }
+
+        /// <summary>
+        /// Decodes a blob path exactly once. The path of an absolute url is already decoded by <see cref="GetOutlineFromUrl"/>;
+        /// decoding it again turns a blob named <c>a%20b.csv</c> into <c>a b.csv</c>. A path is not form data either:
+        /// a <c>+</c> in it is a plus sign, never a space.
+        /// </summary>
+        private static string DecodeBlobPath(string url, string path)
+        {
+            return TryGetAbsoluteUri(url, out _) ? path : Uri.UnescapeDataString(path);
+        }
+
+        /// <summary>
+        /// The last segment of a blob name. <see cref="Path.GetFileName(string)"/> would split at a "\" as well on Windows,
+        /// which Azure Storage keeps as part of the name.
+        /// </summary>
+        private static string GetBlobFileName(string blobName)
+        {
+            return blobName[(blobName.LastIndexOf(Delimiter[0]) + 1)..];
+        }
+
+        /// <summary>
+        /// A blob name as a url path, which <see cref="DecodeBlobPath"/> reads back as that name. Only what a url would
+        /// read otherwise is escaped: a "%" as the start of an escape, a "#" or "?" as the end of the path, a "\" as a
+        /// delimiter. Any other name keeps the url it was always listed under.
+        /// </summary>
+        /// <summary>
+        /// The url of a listed name under its container's url.
+        /// </summary>
+        private static Uri GetListedUri(Uri containerUri, string escapedName)
+        {
+            return GetAbsoluteUri(containerUri, RelativeToBase(escapedName));
+        }
+
+        /// <summary>
+        /// A name as a path relative to a base. <see cref="GetAbsoluteUri(Uri, string)"/> takes a url of any scheme as
+        /// absolute, so a name at a container's root such as <c>Invoice:123.pdf</c> or <c>javascript:x</c> would become
+        /// a url of its own scheme, which addresses no blob.
+        /// </summary>
+        private static string RelativeToBase(string name)
+        {
+            return "./" + name;
+        }
+
+        private static string EscapeBlobName(string name)
+        {
+            return name
+                .Replace("%", "%25")
+                .Replace("#", "%23")
+                .Replace("?", "%3F")
+                .Replace("\\", "%5C");
         }
 
         private static void ThrowIfUrlHasDotSegment(string url)
@@ -712,6 +980,28 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
                 : url;
 
             ThrowIfDotSegment(path);
+        }
+
+        /// <summary>
+        /// A folder url ends with a delimiter. The query a url listed on a SAS connection carries is not part of its path:
+        /// <c>Path.GetFileName</c> read <c>…/c/f/?sv=…&amp;sig=…</c> as a file.
+        /// </summary>
+        private static bool IsFolderUrl(string url)
+        {
+            var path = TryGetAbsoluteUri(url, out var absoluteUri) ? absoluteUri.AbsolutePath : url;
+
+            return path.EndsWith(Delimiter[0]) || path.EndsWith('\\');
+        }
+
+        /// <summary>
+        /// The url up to its query. A url listed on a SAS connection with no public url carries the connection's token
+        /// there, so a log line or an exception message shows a url without it.
+        /// </summary>
+        private static string WithoutQuery(string url)
+        {
+            var queryStart = url.IndexOf('?');
+
+            return queryStart < 0 ? url : url[..queryStart];
         }
 
         /// <summary>
@@ -733,7 +1023,7 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         {
             if (path is not null && path.Split(_relativeUrlSeparators).Any(x => Uri.UnescapeDataString(x) is "." or ".."))
             {
-                throw new ArgumentException($"The blob path '{path}' has a '.' or '..' segment, which would address a different blob or container.");
+                throw new ArgumentException($"The blob path '{WithoutQuery(path)}' has a '.' or '..' segment, which would address a different blob or container.");
             }
         }
 
@@ -748,9 +1038,9 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
 
         private static string GetParentUrl(string baseUri, string blobPrefix, string query = null)
         {
-            var segments = GetOutlineFromUrl(blobPrefix);
+            var segments = GetOutlineFromRelativeUrl(blobPrefix);
             var parentPath = string.Join(Delimiter, segments.Take(segments.Length - 1));
-            var result = GetAbsoluteUri(baseUri, parentPath, query).AbsoluteUri;
+            var result = GetAbsoluteUri(baseUri, RelativeToBase(parentPath), query).AbsoluteUri;
 
             return result;
         }
