@@ -59,6 +59,64 @@ public class AzureBlobProviderMoveAndRemoveTests
         Assert.DoesNotContain("DELETE /c/f HTTP/1.1", storage.RequestLines);
     }
 
+    // A blob the provider refuses, here one whose name holds an encoded dot segment, stops the move before the first copy
+    [Fact]
+    public async Task MoveAsyncPublic_FolderWithABlobItRefuses_MovesNothing()
+    {
+        using var storage = StubBlobService.Listing(["f/a.csv", "f/%2e%2e"]);
+
+        await Assert.ThrowsAsync<ArgumentException>(() => storage.CreateProvider(hostStyle: true).MoveAsyncPublic("c/f/", "c/g/"));
+
+        Assert.DoesNotContain(storage.RequestLines, x => x.StartsWith("HEAD ", StringComparison.Ordinal));
+    }
+
+    // Read as the other operations read it, a "#" or "?" in a relative url is part of the name
+    [Theory]
+    [InlineData("a#b.csv", "a%23b.csv")]
+    [InlineData("a?b.csv", "a%3Fb.csv")]
+    public async Task RemoveAsync_RelativeUrlWithAHashOrQuestionMark_DeletesThatBlob(string name, string requestName)
+    {
+        using var storage = StubBlobService.Listing([]);
+
+        await storage.CreateProvider(hostStyle: true).RemoveAsync([$"c/f/{name}"]);
+
+        Assert.Equal($"DELETE /c/f/{requestName} HTTP/1.1", Assert.Single(storage.RequestLines));
+    }
+
+    // A relative url splits at a "\" as at a "/"
+    [Fact]
+    public async Task MoveAsyncPublic_RelativeFolderUrlEndingWithABackslash_MovesThatFolder()
+    {
+        using var storage = StubBlobService.Listing(["f/a.csv"]);
+
+        await storage.CreateProvider(hostStyle: true).MoveAsyncPublic("c/f\\", "c/g\\");
+
+        Assert.Contains("HEAD /c/g/a.csv HTTP/1.1", storage.RequestLines);
+        Assert.DoesNotContain(storage.RequestLines, x => x.Contains("%2F%2F", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task SearchAsync_RelativeFolderUrlEndingWithABackslash_ListsThatFolder()
+    {
+        using var storage = StubBlobService.Listing(["f/a.csv"]);
+
+        await storage.CreateProvider(hostStyle: true).SearchAsync("c/f\\", keyword: null);
+
+        Assert.Contains(storage.RequestLines, x => x.Contains("prefix=f%2F", StringComparison.Ordinal));
+        Assert.DoesNotContain(storage.RequestLines, x => x.Contains("%2F%2F", StringComparison.Ordinal));
+    }
+
+    // A blob name may start with a "/", which lists a folder named "" at the container's root
+    [Fact]
+    public async Task SearchAsync_RootFolderNamedEmpty_IsListed()
+    {
+        using var storage = StubBlobService.Listing([], ["/"]);
+
+        var result = await storage.CreateProvider(hostStyle: true).SearchAsync("c/", keyword: null);
+
+        Assert.Single(result.Results);
+    }
+
     // The blobs are listed and written in the source's container
     [Theory]
     [InlineData("c/f/a.csv", "d/f/a.csv")]

@@ -53,6 +53,14 @@ public class AzureBlobProviderRoundTripTests
         "\u00fc.csv",
     ];
 
+    // At a container's root, a name with a ":" before any "/" may read as a url of its own scheme; "a:" may read as a drive
+    private static readonly string[] _rootNames =
+    [
+        "a:b.csv",
+        "Invoice:123.pdf",
+        "javascript:alert(1)",
+    ];
+
     public static TheoryData<string, UrlForm> NamesInEachForm()
     {
         var data = new TheoryData<string, UrlForm>();
@@ -78,6 +86,61 @@ public class AzureBlobProviderRoundTripTests
         await CreateProvider(storage, form).GetBlobInfoAsync(url);
 
         Assert.Equal(expected, Assert.Single(storage.RequestLines));
+    }
+
+    public static TheoryData<string, UrlForm> RootNamesInEachForm()
+    {
+        var data = new TheoryData<string, UrlForm>();
+        foreach (var name in _rootNames)
+        {
+            foreach (var form in Enum.GetValues<UrlForm>())
+            {
+                data.Add(name, form);
+            }
+        }
+
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(RootNamesInEachForm))]
+    public async Task GetBlobInfoAsync_ListedRootBlobUrl_RequestsTheListedBlob(string name, UrlForm form)
+    {
+        using var storage = StubBlobService.Listing([name]);
+        var url = await ListedBlobUrlAsync(storage, form, "c/");
+        var expected = await SdkExistsRequestAsync(storage, name);
+
+        await CreateProvider(storage, form).GetBlobInfoAsync(url);
+
+        Assert.Equal(expected, Assert.Single(storage.RequestLines));
+    }
+
+    [Theory]
+    [MemberData(nameof(RootNamesInEachForm))]
+    public async Task SearchAsync_ListedRootFolderUrl_ListsTheListedFolder(string name, UrlForm form)
+    {
+        using var storage = StubBlobService.Listing([], [$"{name}/"]);
+        var url = await ListedFolderUrlAsync(storage, form, "c/");
+        var expected = await SdkListRequestAsync(storage, $"{name}/", hierarchical: true);
+
+        await CreateProvider(storage, form).SearchAsync(url, keyword: null);
+
+        Assert.Equal(expected, storage.RequestLines.Last());
+    }
+
+    [Theory]
+    [MemberData(nameof(RootNamesInEachForm))]
+    public async Task SearchAsync_ParentUrlOfAFolderInARootFolder_ListsThatRootFolder(string name, UrlForm form)
+    {
+        using var storage = StubBlobService.Listing([], [$"{name}/s/"]);
+        var provider = CreateProvider(storage, form);
+        var listed = Assert.IsType<BlobFolder>(Assert.Single((await provider.SearchAsync($"c/{name}/", keyword: null)).Results));
+        storage.RequestLines.Clear();
+        var expected = await SdkListRequestAsync(storage, $"{name}/", hierarchical: true);
+
+        await provider.SearchAsync(listed.ParentUrl, keyword: null);
+
+        Assert.Equal(expected, storage.RequestLines.Last());
     }
 
     public static TheoryData<string> Names()
@@ -257,17 +320,17 @@ public class AzureBlobProviderRoundTripTests
         return storage.CreateProvider(hostStyle: true, publicUrl: publicUrl);
     }
 
-    private static async Task<string> ListedBlobUrlAsync(StubBlobService storage, UrlForm form)
+    private static async Task<string> ListedBlobUrlAsync(StubBlobService storage, UrlForm form, string folderUrl = "c/f/")
     {
-        var listed = Assert.IsType<BlobInfo>(Assert.Single((await CreateProvider(storage, form).SearchAsync("c/f/", keyword: null)).Results));
+        var listed = Assert.IsType<BlobInfo>(Assert.Single((await CreateProvider(storage, form).SearchAsync(folderUrl, keyword: null)).Results));
         storage.RequestLines.Clear();
 
         return form == UrlForm.Relative ? listed.RelativeUrl : listed.Url;
     }
 
-    private static async Task<string> ListedFolderUrlAsync(StubBlobService storage, UrlForm form)
+    private static async Task<string> ListedFolderUrlAsync(StubBlobService storage, UrlForm form, string folderUrl = "c/f/")
     {
-        var listed = Assert.IsType<BlobFolder>(Assert.Single((await CreateProvider(storage, form).SearchAsync("c/f/", keyword: null)).Results));
+        var listed = Assert.IsType<BlobFolder>(Assert.Single((await CreateProvider(storage, form).SearchAsync(folderUrl, keyword: null)).Results));
         storage.RequestLines.Clear();
 
         return form == UrlForm.Relative ? listed.RelativeUrl : listed.Url;

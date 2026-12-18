@@ -62,8 +62,10 @@ public class AzureBlobProviderSecurityTests
         "/c/x/../../other/s.csv",
         "c/x/%2e%2e/%2E%2E/other/s.csv",
         "https://account.blob.core.windows.net/c/x/%2e%2e/%2e%2e/other/s.csv",
-        // The path of an absolute url is decoded twice on its way to a blob name
+        // Decoded once, the path names segments "%2e%2e", which are refused as well rather than taken as names
         "https://account.blob.core.windows.net/c/x/%252e%252e/%252e%252e/other/s.csv",
+        // The path of an absolute url is decoded before it is split, so this names container ".."
+        "https://account.blob.core.windows.net/..%2Fother/s.csv",
         // An absolute url that is not well-formed, where System.Uri turns "\" into "/"
         "https://account.blob.core.windows.net/c/x/..\\..\\other/s.csv",
         "https://account.blob.core.windows.net/c/x/../../other/my file.csv",

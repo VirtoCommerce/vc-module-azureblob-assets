@@ -128,6 +128,19 @@ public class AzureBlobServicePrincipalTests
         Assert.DoesNotContain(logger.Messages, x => x.Contains("sig=", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public void Constructor_PublicUrlWithAToken_LogsItWithoutTheToken()
+    {
+        using var storage = new StubBlobService(HttpStatusCode.OK, errorCode: null);
+        var logger = new CapturingLogger();
+        var options = Options.Create(new AzureBlobOptions { ConnectionString = storage.ConnectionString, PublicUrl = "https://cdn.example.net/static?sv=2022-11-02&sig=c2ln" });
+
+        _ = new AzureBlobProvider(options, Mock.Of<IFileExtensionService>(), null, logger);
+
+        Assert.Contains(logger.Messages, x => x.Contains("https://cdn.example.net/static", StringComparison.Ordinal));
+        Assert.DoesNotContain(logger.Messages, x => x.Contains("sig=", StringComparison.Ordinal));
+    }
+
     // A url listed on a SAS connection with no public url carries the token, and an exception message may reach a log
     public static TheoryData<string, Func<AzureBlobProvider, Task>> RefusedUrlsWithAToken()
     {
