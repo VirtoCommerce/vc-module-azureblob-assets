@@ -2,7 +2,6 @@ using System;
 using System.Linq;
 using System.Net;
 using System.Threading.Tasks;
-using System.Xml.Linq;
 using VirtoCommerce.AssetsModule.Core.Assets;
 using Xunit;
 
@@ -62,7 +61,7 @@ public class AzureBlobProviderBlobNameTests
     [InlineData("a\\b.csv", "/devstoreaccount1/c/f/a%5Cb.csv")]
     public async Task SearchAsync_BlobNameAUrlWouldMisread_ListsUrlOfThatBlob(string name, string expectedPath)
     {
-        using var storage = ListingStorage([$"f/{name}"]);
+        using var storage = StubBlobService.Listing([$"f/{name}"]);
         var provider = storage.CreateProvider();
 
         var listed = Assert.IsType<BlobInfo>(Assert.Single((await provider.SearchAsync("c/f/", keyword: null)).Results));
@@ -77,7 +76,7 @@ public class AzureBlobProviderBlobNameTests
     [InlineData("a b.csv", "a%20b.csv")]
     public async Task SearchAsync_OrdinaryBlobName_KeepsItsListedUrl(string name, string expectedUrlName)
     {
-        using var storage = ListingStorage([$"f/{name}"]);
+        using var storage = StubBlobService.Listing([$"f/{name}"]);
         var provider = storage.CreateProvider();
 
         var listed = Assert.IsType<BlobInfo>(Assert.Single((await provider.SearchAsync("c/f/", keyword: null)).Results));
@@ -88,7 +87,7 @@ public class AzureBlobProviderBlobNameTests
     [Fact]
     public async Task SearchAsync_BlobNameWithPercentEscape_NamesTheBlobAsItIs()
     {
-        using var storage = ListingStorage(["f/report%202024.csv"]);
+        using var storage = StubBlobService.Listing(["f/report%202024.csv"]);
         var provider = storage.CreateProvider();
 
         var listed = Assert.IsType<BlobInfo>(Assert.Single((await provider.SearchAsync("c/f/", keyword: null)).Results));
@@ -99,7 +98,7 @@ public class AzureBlobProviderBlobNameTests
     [Fact]
     public async Task SearchAsync_FolderNameWithPercentEscape_ListsUrlsOfThatFolderAndItsParent()
     {
-        using var storage = ListingStorage([], ["f%20x/s%20y/"]);
+        using var storage = StubBlobService.Listing([], ["f%20x/s%20y/"]);
         var provider = storage.CreateProvider();
 
         var listed = Assert.IsType<BlobFolder>(Assert.Single((await provider.SearchAsync("c/f%2520x/", keyword: null)).Results));
@@ -129,7 +128,7 @@ public class AzureBlobProviderBlobNameTests
     [InlineData(AccountUrl + "/c/f/", AccountUrl + "/c/g/", "f/a%20b.csv", "/devstoreaccount1/c/g/a%2520b.csv", "/devstoreaccount1/c/f/a%2520b.csv")]
     public async Task MoveAsyncPublic_BlobNameWithPercentEscape_MovesThatBlob(string oldUrl, string newUrl, string listedName, string targetPath, string sourcePath)
     {
-        using var storage = ListingStorage([listedName]);
+        using var storage = StubBlobService.Listing([listedName]);
         var provider = storage.CreateProvider();
 
         await provider.MoveAsyncPublic(oldUrl, newUrl);
@@ -140,7 +139,7 @@ public class AzureBlobProviderBlobNameTests
     [Fact]
     public async Task CopyAsync_DestinationNamedWithAnEncodedDelimiter_WritesThatFolderAndNotOneInsideTheSource()
     {
-        using var storage = ListingStorage(["foo/a.csv"]);
+        using var storage = StubBlobService.Listing(["foo/a.csv"]);
         var provider = storage.CreateProvider();
 
         await provider.CopyAsync($"{AccountUrl}/c/foo/", $"{AccountUrl}/c/foo%252Fbar/");
@@ -151,7 +150,7 @@ public class AzureBlobProviderBlobNameTests
     [Fact]
     public async Task MoveAsyncPublic_ListedNameWithDotSegment_ThrowsBeforeTouchingIt()
     {
-        using var storage = ListingStorage(["f/../x.csv"]);
+        using var storage = StubBlobService.Listing(["f/../x.csv"]);
         var provider = storage.CreateProvider();
 
         await Assert.ThrowsAsync<ArgumentException>(() => provider.MoveAsyncPublic("c/f/", "c/g/"));
@@ -162,7 +161,7 @@ public class AzureBlobProviderBlobNameTests
     [Fact]
     public async Task MoveAsyncPublic_WhenSourceIsAContainer_ThrowsBeforeAnyRequest()
     {
-        using var storage = ListingStorage(["a.csv"]);
+        using var storage = StubBlobService.Listing(["a.csv"]);
         var provider = storage.CreateProvider();
 
         await Assert.ThrowsAsync<ArgumentException>(() => provider.MoveAsyncPublic("c/", "c/sub/"));
@@ -175,45 +174,5 @@ public class AzureBlobProviderBlobNameTests
     private static string OnAccount(StubBlobService storage, string listedUrl)
     {
         return listedUrl.Replace(storage.BlobEndpoint, AccountUrl);
-    }
-
-    // Lists the given blobs and folders for any listing request, finds the container, and finds no blob
-    private static StubBlobService ListingStorage(string[] blobNames, string[] folderPrefixes = null)
-    {
-        var listing = ListBlobsXml(blobNames, folderPrefixes ?? []);
-
-        return new StubBlobService(x =>
-        {
-            if (x.Contains("comp=list", StringComparison.Ordinal))
-            {
-                return new StubResponse(HttpStatusCode.OK, Body: listing);
-            }
-
-            if (x.Contains("restype=container", StringComparison.Ordinal))
-            {
-                return new StubResponse(HttpStatusCode.OK);
-            }
-
-            return new StubResponse(HttpStatusCode.NotFound, "BlobNotFound");
-        });
-    }
-
-    private static string ListBlobsXml(string[] blobNames, string[] folderPrefixes)
-    {
-        var blobs = blobNames.Select(x => new XElement("Blob",
-            new XElement("Name", x),
-            new XElement("Properties",
-                new XElement("Creation-Time", StubBlobService.LastModified),
-                new XElement("Last-Modified", StubBlobService.LastModified),
-                new XElement("Etag", "0x1"),
-                new XElement("Content-Length", 1),
-                new XElement("BlobType", "BlockBlob"))));
-        var folders = folderPrefixes.Select(x => new XElement("BlobPrefix", new XElement("Name", x)));
-
-        return new XElement("EnumerationResults",
-            new XAttribute("ServiceEndpoint", "http://localhost/"),
-            new XAttribute("ContainerName", "c"),
-            new XElement("Blobs", blobs.Concat(folders)),
-            new XElement("NextMarker")).ToString();
     }
 }

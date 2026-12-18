@@ -709,7 +709,7 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
 
             var relativeUrl = GetRelativeUrl(blob.Uri);
             var publicUri = GetAbsoluteUri(GetPublicBaseUri(), relativeUrl);
-            var fileName = Path.GetFileName(blob.Name);
+            var fileName = GetBlobFileName(blob.Name);
 
             blobInfo.Url = publicUri.AbsoluteUri;
             blobInfo.RelativeUrl = relativeUrl;
@@ -729,7 +729,7 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             var urlPath = EscapeBlobName(blob.Name);
             var publicAbsoluteUri = GetAbsoluteUri(publicBaseUri, urlPath);
             var internalAbsoluteUri = GetAbsoluteUri(internalBaseUri, urlPath);
-            var fileName = Path.GetFileName(blob.Name);
+            var fileName = GetBlobFileName(blob.Name);
 
             blobInfo.Url = publicAbsoluteUri.AbsoluteUri;
             blobInfo.RelativeUrl = GetRelativeUrl(internalAbsoluteUri);
@@ -873,6 +873,15 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         private static string DecodeBlobPath(string url, string path)
         {
             return TryGetAbsoluteUri(url, out _) ? path : Uri.UnescapeDataString(path);
+        }
+
+        /// <summary>
+        /// The last segment of a blob name. <see cref="Path.GetFileName(string)"/> would split at a "\" as well on Windows,
+        /// which Azure Storage keeps as part of the name.
+        /// </summary>
+        private static string GetBlobFileName(string blobName)
+        {
+            return blobName[(blobName.LastIndexOf(Delimiter[0]) + 1)..];
         }
 
         /// <summary>

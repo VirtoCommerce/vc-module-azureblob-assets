@@ -1,10 +1,13 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Xml.Linq;
 using Microsoft.Extensions.Options;
 using Moq;
 using VirtoCommerce.AssetsModule.Core.Services;
@@ -33,7 +36,7 @@ internal sealed class StubBlobService : IDisposable
     // The well-known Azurite account key: the provider needs a key to build its client, the stub never checks it
     private const string AccountKey = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==";
 
-    private readonly TcpListener _listener;
+    private readonly List<TcpListener> _listeners = [];
     private readonly CancellationTokenSource _stopping = new();
     private readonly Func<string, StubResponse> _respond;
 
@@ -45,45 +48,123 @@ internal sealed class StubBlobService : IDisposable
     public StubBlobService(Func<string, StubResponse> respond)
     {
         _respond = respond;
-        _listener = new TcpListener(IPAddress.Loopback, 0);
-        _listener.Start();
-        _ = AcceptAsync();
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        _listeners.Add(listener);
+        Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        // "localhost" resolves to ::1 first, and a refused connection there costs seconds before the client tries 127.0.0.1
+        try
+        {
+            var listenerV6 = new TcpListener(IPAddress.IPv6Loopback, Port);
+            listenerV6.Start();
+            _listeners.Add(listenerV6);
+        }
+        catch (SocketException)
+        {
+            // No IPv6 loopback, or the port is taken there: host-style requests still arrive, only slower
+        }
+
+        foreach (var x in _listeners)
+        {
+            _ = AcceptAsync(x);
+        }
     }
 
-    public string BlobEndpoint => $"http://127.0.0.1:{((IPEndPoint)_listener.LocalEndpoint).Port}/devstoreaccount1";
+    /// <summary>
+    /// Lists the given blobs and folders for any listing request, finds the container, and finds no blob.
+    /// </summary>
+    public static StubBlobService Listing(string[] blobNames, string[] folderPrefixes = null)
+    {
+        var listing = ListBlobsXml(blobNames, folderPrefixes ?? []);
+
+        return new StubBlobService(x =>
+        {
+            if (x.Contains("comp=list", StringComparison.Ordinal))
+            {
+                return new StubResponse(HttpStatusCode.OK, Body: listing);
+            }
+
+            if (x.Contains("restype=container", StringComparison.Ordinal))
+            {
+                return new StubResponse(HttpStatusCode.OK);
+            }
+
+            return new StubResponse(HttpStatusCode.NotFound, "BlobNotFound");
+        });
+    }
+
+    public int Port { get; }
+
+    public string BlobEndpoint => $"http://127.0.0.1:{Port}/devstoreaccount1";
+
+    /// <summary>
+    /// The endpoint host-style, as an Azure account's: no account segment in the path, so the container comes first
+    /// in every url the provider builds, a relative one included, and the url can be given back to it.
+    /// </summary>
+    public string HostStyleBlobEndpoint => $"http://localhost:{Port}";
 
     public string ConnectionString => $"DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey={AccountKey};BlobEndpoint={BlobEndpoint};";
+
+    public string HostStyleConnectionString => ConnectionString.Replace(BlobEndpoint, HostStyleBlobEndpoint);
 
     /// <summary>
     /// The request lines received, such as <c>HEAD /devstoreaccount1/c/a.csv HTTP/1.1</c>.
     /// </summary>
     public ConcurrentQueue<string> RequestLines { get; } = new();
 
-    public AzureBlobProvider CreateProvider()
+    public AzureBlobProvider CreateProvider(bool hostStyle = false, string publicUrl = null)
     {
         var fileExtensionService = new Mock<IFileExtensionService>();
         fileExtensionService
             .Setup(x => x.IsExtensionAllowedAsync(It.IsAny<string>()))
             .ReturnsAsync(true);
+        var options = new AzureBlobOptions
+        {
+            ConnectionString = hostStyle ? HostStyleConnectionString : ConnectionString,
+            PublicUrl = publicUrl,
+        };
 
-        return new AzureBlobProvider(Options.Create(new AzureBlobOptions { ConnectionString = ConnectionString }), fileExtensionService.Object, eventPublisher: null);
+        return new AzureBlobProvider(Options.Create(options), fileExtensionService.Object, eventPublisher: null);
     }
 
     public void Dispose()
     {
         _stopping.Cancel();
-        _listener.Stop();
+        foreach (var x in _listeners)
+        {
+            x.Stop();
+        }
         _stopping.Dispose();
     }
 
-    private async Task AcceptAsync()
+    private static string ListBlobsXml(string[] blobNames, string[] folderPrefixes)
+    {
+        var blobs = blobNames.Select(x => new XElement("Blob",
+            new XElement("Name", x),
+            new XElement("Properties",
+                new XElement("Creation-Time", LastModified),
+                new XElement("Last-Modified", LastModified),
+                new XElement("Etag", "0x1"),
+                new XElement("Content-Length", 1),
+                new XElement("BlobType", "BlockBlob"))));
+        var folders = folderPrefixes.Select(x => new XElement("BlobPrefix", new XElement("Name", x)));
+
+        return new XElement("EnumerationResults",
+            new XAttribute("ServiceEndpoint", "http://localhost/"),
+            new XAttribute("ContainerName", "c"),
+            new XElement("Blobs", blobs.Concat(folders)),
+            new XElement("NextMarker")).ToString();
+    }
+
+    private async Task AcceptAsync(TcpListener listener)
     {
         while (!_stopping.IsCancellationRequested)
         {
             TcpClient client;
             try
             {
-                client = await _listener.AcceptTcpClientAsync(_stopping.Token);
+                client = await listener.AcceptTcpClientAsync(_stopping.Token);
             }
             catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or SocketException)
             {
