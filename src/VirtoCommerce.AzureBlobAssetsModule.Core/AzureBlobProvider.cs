@@ -472,6 +472,11 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
                 newPath = GetDirectoryPathFromUrl(newUrl);
             }
 
+            if (oldPath is null)
+            {
+                throw new ArgumentException($"The url '{oldUrl}' names a container, which cannot be moved or copied.", nameof(oldUrl));
+            }
+
             ValidateDestinationNotNestedInSource(oldPath, newPath);
 
             var taskList = new List<Task>();
@@ -480,42 +485,38 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
 
             await foreach (var blobItem in blobItems)
             {
-                var blobName = UrlHelperExtensions.Combine(container.Name, blobItem.Name);
-                var newBlobName = blobName.Replace(oldPath, newPath);
+                // A listed name starts with the prefix it was listed by
+                var newBlobName = newPath + blobItem.Name[oldPath.Length..];
 
-                taskList.Add(MoveBlob(container, blobName, newBlobName, isCopy));
+                taskList.Add(MoveBlob(container, blobItem.Name, newBlobName, isCopy));
             }
 
             await Task.WhenAll(taskList);
         }
 
         /// <summary>
-        /// Move blob new URL and remove old blob
+        /// Copies a blob to a new name and, unless it is a copy, deletes the source.
         /// </summary>
-        /// <param name="container"></param>
-        /// <param name="oldUrl"></param>
-        /// <param name="newUrl"></param>
-        /// <param name="isCopy"></param>
-        private async Task MoveBlob(BlobContainerClient container, string oldUrl, string newUrl, bool isCopy)
+        /// <remarks>
+        /// Takes blob names, not urls: a name is decoded already, and read as a url it would be decoded again, so a blob
+        /// named <c>a%20b.csv</c> would be taken for <c>a b.csv</c>, and a target named <c>foo%2Fbar/a.csv</c> would be
+        /// written to <c>foo/bar/a.csv</c>, past the nested-destination check.
+        /// </remarks>
+        private async Task MoveBlob(BlobContainerClient container, string sourceName, string targetName, bool isCopy)
         {
-            var targetPath = newUrl.EndsWith(Delimiter)
-                ? GetDirectoryPathFromUrl(newUrl)
-                : GetFilePathFromUrl(newUrl);
+            ThrowIfDotSegment(sourceName);
+            ThrowIfDotSegment(targetName);
 
-            if (!await _fileExtensionService.IsExtensionAllowedAsync(targetPath))
+            if (!await _fileExtensionService.IsExtensionAllowedAsync(targetName))
             {
-                throw new PlatformException($"File extension {Path.GetExtension(targetPath)} is not allowed. Please contact administrator.");
+                throw new PlatformException($"File extension {Path.GetExtension(targetName)} is not allowed. Please contact administrator.");
             }
 
-            var target = container.GetBlockBlobClient(targetPath);
+            var target = container.GetBlockBlobClient(targetName);
 
             if (!await target.ExistsAsync())
             {
-                var sourcePath = oldUrl.EndsWith(Delimiter)
-                    ? GetDirectoryPathFromUrl(oldUrl)
-                    : GetFilePathFromUrl(oldUrl);
-
-                var sourceBlob = container.GetBlockBlobClient(sourcePath);
+                var sourceBlob = container.GetBlockBlobClient(sourceName);
 
                 if (await sourceBlob.ExistsAsync())
                 {
@@ -707,7 +708,7 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
 
             var relativeUrl = GetRelativeUrl(blob.Uri);
             var publicUri = GetAbsoluteUri(GetPublicBaseUri(), relativeUrl);
-            var fileName = Path.GetFileName(Uri.UnescapeDataString(blob.Name));
+            var fileName = Path.GetFileName(blob.Name);
 
             blobInfo.Url = publicUri.AbsoluteUri;
             blobInfo.RelativeUrl = relativeUrl;
@@ -724,9 +725,10 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         {
             var blobInfo = AbstractTypeFactory<BlobInfo>.TryCreateInstance();
 
-            var publicAbsoluteUri = GetAbsoluteUri(publicBaseUri, blob.Name);
-            var internalAbsoluteUri = GetAbsoluteUri(internalBaseUri, blob.Name);
-            var fileName = Path.GetFileName(Uri.UnescapeDataString(blob.Name));
+            var urlPath = EscapeBlobName(blob.Name);
+            var publicAbsoluteUri = GetAbsoluteUri(publicBaseUri, urlPath);
+            var internalAbsoluteUri = GetAbsoluteUri(internalBaseUri, urlPath);
+            var fileName = Path.GetFileName(blob.Name);
 
             blobInfo.Url = publicAbsoluteUri.AbsoluteUri;
             blobInfo.RelativeUrl = GetRelativeUrl(internalAbsoluteUri);
@@ -747,12 +749,13 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         {
             var folder = AbstractTypeFactory<BlobFolder>.TryCreateInstance();
 
-            var publicAbsoluteUri = GetAbsoluteUri(publicBaseUri, blobHierarchyItem.Prefix);
-            var internalAbsoluteUri = GetAbsoluteUri(internalBaseUri, blobHierarchyItem.Prefix);
+            var urlPath = EscapeBlobName(blobHierarchyItem.Prefix);
+            var publicAbsoluteUri = GetAbsoluteUri(publicBaseUri, urlPath);
+            var internalAbsoluteUri = GetAbsoluteUri(internalBaseUri, urlPath);
 
-            folder.Name = GetOutlineFromUrl(blobHierarchyItem.Prefix).Last();
+            folder.Name = Uri.UnescapeDataString(GetOutlineFromUrl(urlPath).Last());
             folder.Url = publicAbsoluteUri.AbsoluteUri;
-            folder.ParentUrl = GetParentUrl(publicBaseUri, blobHierarchyItem.Prefix);
+            folder.ParentUrl = GetParentUrl(publicBaseUri, urlPath);
             folder.RelativeUrl = GetRelativeUrl(internalAbsoluteUri);
             folder.ModifiedDate = folder.CreatedDate = containerProperties.LastModified.UtcDateTime;
 
@@ -869,6 +872,20 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         private static string DecodeBlobPath(string url, string path)
         {
             return TryGetAbsoluteUri(url, out _) ? path : Uri.UnescapeDataString(path);
+        }
+
+        /// <summary>
+        /// A blob name as a url path, which <see cref="DecodeBlobPath"/> reads back as that name. Only what a url would
+        /// read otherwise is escaped: a "%" as the start of an escape, a "#" or "?" as the end of the path, a "\" as a
+        /// delimiter. Any other name keeps the url it was always listed under.
+        /// </summary>
+        private static string EscapeBlobName(string name)
+        {
+            return name
+                .Replace("%", "%25")
+                .Replace("#", "%23")
+                .Replace("?", "%3F")
+                .Replace("\\", "%5C");
         }
 
         private static void ThrowIfUrlHasDotSegment(string url)

@@ -13,24 +13,38 @@ using VirtoCommerce.AzureBlobAssetsModule.Core;
 namespace VirtoCommerce.AzureBlobAssetsModule.Tests;
 
 /// <summary>
+/// The answer to one request: its status, <c>x-ms-error-code</c> and an XML body, if any.
+/// </summary>
+internal sealed record StubResponse(HttpStatusCode Status, string ErrorCode = null, string Body = null);
+
+/// <summary>
 /// A blob service endpoint on the loopback interface that answers every request with one status and
-/// <c>x-ms-error-code</c>, and records the request lines it was sent. Lets a test see what the provider does with a
-/// storage error, and which paths it asks for, without a storage account or an emulator.
+/// <c>x-ms-error-code</c>, or with what a function returns for its request line, and records the request lines it was
+/// sent. Lets a test see what the provider does with a storage error or a listing, and which paths it asks for,
+/// without a storage account or an emulator.
 /// </summary>
 internal sealed class StubBlobService : IDisposable
 {
+    /// <summary>
+    /// The time every response and every listed blob was last modified.
+    /// </summary>
+    public const string LastModified = "Thu, 01 Jan 2026 00:00:00 GMT";
+
     // The well-known Azurite account key: the provider needs a key to build its client, the stub never checks it
     private const string AccountKey = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==";
 
     private readonly TcpListener _listener;
     private readonly CancellationTokenSource _stopping = new();
-    private readonly int _status;
-    private readonly string _errorCode;
+    private readonly Func<string, StubResponse> _respond;
 
     public StubBlobService(HttpStatusCode status, string errorCode)
+        : this(_ => new StubResponse(status, errorCode))
     {
-        _status = (int)status;
-        _errorCode = errorCode;
+    }
+
+    public StubBlobService(Func<string, StubResponse> respond)
+    {
+        _respond = respond;
         _listener = new TcpListener(IPAddress.Loopback, 0);
         _listener.Start();
         _ = AcceptAsync();
@@ -92,10 +106,15 @@ internal sealed class StubBlobService : IDisposable
                 return;
             }
 
-            RequestLines.Enqueue(request[..requestLineEnd]);
+            var requestLine = request[..requestLineEnd];
+            RequestLines.Enqueue(requestLine);
 
-            var response = $"HTTP/1.1 {_status} Stub\r\nx-ms-error-code: {_errorCode}\r\nx-ms-request-id: {Guid.NewGuid()}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            await stream.WriteAsync(Encoding.ASCII.GetBytes(response));
+            var answer = _respond(requestLine);
+            var body = answer.Body is null ? [] : Encoding.UTF8.GetBytes(answer.Body);
+            var contentType = answer.Body is null ? null : "Content-Type: application/xml\r\n";
+            var head = $"HTTP/1.1 {(int)answer.Status} Stub\r\nx-ms-error-code: {answer.ErrorCode}\r\nx-ms-request-id: {Guid.NewGuid()}\r\nLast-Modified: {LastModified}\r\nETag: \"0x1\"\r\n{contentType}Content-Length: {body.Length}\r\nConnection: close\r\n\r\n";
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(head));
+            await stream.WriteAsync(body);
         }
     }
 
