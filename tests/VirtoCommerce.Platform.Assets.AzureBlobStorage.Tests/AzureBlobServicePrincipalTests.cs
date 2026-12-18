@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure;
@@ -92,6 +93,23 @@ public class AzureBlobServicePrincipalTests
         var message = Assert.Single(logger.Messages);
         Assert.Contains("BlobServiceUri='https://myaccount.blob.core.windows.net/'", message);
         Assert.DoesNotContain("sig=", message);
+    }
+
+    [Fact]
+    public async Task SearchAsync_SasConnection_LogsTheFolderUrlWithoutTheToken()
+    {
+        // With no public url, a listed folder url carries the token, and the Assets blade sends it back as the folder url
+        using var storage = new StubBlobService(x => x.Contains("comp=list", StringComparison.Ordinal)
+            ? new StubResponse(HttpStatusCode.OK, Body: "<EnumerationResults ServiceEndpoint=\"http://localhost/\" ContainerName=\"c\"><Blobs /><NextMarker /></EnumerationResults>")
+            : new StubResponse(HttpStatusCode.OK));
+        var logger = new CapturingLogger();
+        var options = CreateOptions($"BlobEndpoint={storage.BlobEndpoint};SharedAccessSignature=sv=2022-11-02&ss=b&srt=co&sp=rl&se=2099-01-01T00:00:00Z&sig=c2ln");
+        var provider = new AzureBlobProvider(options, Mock.Of<IFileExtensionService>(), null, logger);
+
+        await provider.SearchAsync("https://myaccount.blob.core.windows.net/c/f/?sv=2022-11-02&sig=c2ln", keyword: null);
+
+        Assert.Contains(logger.Messages, x => x.Contains("folderUrl='https://myaccount.blob.core.windows.net/c/f/'", StringComparison.Ordinal));
+        Assert.DoesNotContain(logger.Messages, x => x.Contains("sig=", StringComparison.Ordinal));
     }
 
     [Fact]

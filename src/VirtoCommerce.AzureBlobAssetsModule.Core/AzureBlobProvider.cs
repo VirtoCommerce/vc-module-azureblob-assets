@@ -343,10 +343,11 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
                 {
                     var internalBaseUri = container.Uri; // absoluteUri is escaped already
                     var publicBaseUri = GetAbsoluteUri(GetPublicBaseUri(), container.Name + Delimiter);
-                    // Without the query, as at initialization; the public base carries the service's when no public url is set
+                    // Without the query, as at initialization. The public base carries the service's when no public url is set,
+                    // and so does a folder url listed on it, which the Assets blade sends back here.
                     _logger.LogDebug(
                         "SearchAsync: folderUrl='{FolderUrl}', container='{Container}', internalBaseUri='{InternalBaseUri}', publicBaseUri='{PublicBaseUri}', publicUrlConfigured={PublicUrlConfigured}",
-                        folderUrl,
+                        TryGetAbsoluteUri(folderUrl, out var folderUri) ? folderUri.GetLeftPart(UriPartial.Path) : folderUrl,
                         container.Name,
                         internalBaseUri.GetLeftPart(UriPartial.Path),
                         publicBaseUri.GetLeftPart(UriPartial.Path),
