@@ -35,6 +35,8 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         public const string ProviderName = "AzureBlobStorage";
         public const string BlobCacheControlPropertyValue = "public, max-age=604800";
         private const string Delimiter = "/";
+        // The empty blob CreateFolderAsync writes, since a folder exists only while a blob is in it
+        private const string FolderMarkerName = ".keep";
         private static readonly char[] _relativeUrlSeparators = [Delimiter[0], '\\'];
         private static readonly char[] _absoluteUrlSeparators = [Delimiter[0]];
 
@@ -271,46 +273,88 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
                 return;
             }
 
-            // Every url is checked before the first delete
-            Array.ForEach(urlsToDelete, ThrowIfUrlHasDotSegment);
+            // Every url is resolved, and every folder listed, before the first delete, so a url or a listed name refused
+            // on the way does not leave the removal half done
+            var targets = urlsToDelete.Select(GetRemoveTarget).ToArray();
 
-            foreach (var url in urlsToDelete)
+            var blobsToDelete = new List<BlobClient>();
+            var containersToDelete = new List<BlobContainerClient>();
+
+            foreach (var (container, path, isFolder) in targets)
             {
-                // Read as every other operation reads it. Made absolute first, a relative url would end at a "#" or "?"
-                // that its blob name holds: "c/f/a#b.csv" would delete "f/a".
-                var container = GetBlobContainerClient(url);
-
-                var isFolder = IsFolderUrl(url);
-                var blobSearchPrefix = isFolder
-                    ? GetDirectoryPathFromUrl(url)
-                    : GetFilePathFromUrl(url);
-
-                if (string.IsNullOrEmpty(blobSearchPrefix))
+                if (path is null)
                 {
-                    await container.DeleteIfExistsAsync();
+                    containersToDelete.Add(container);
+                }
+                else if (isFolder)
+                {
+                    var blobItems = container.GetBlobsAsync(BlobTraits.None, BlobStates.None, path, CancellationToken.None);
+                    await foreach (var blobItem in blobItems)
+                    {
+                        // A request uri is normalized: a listed "f/../../other/x" would be deleted as "/other/x"
+                        ThrowIfDotSegment(blobItem.Name);
+
+                        if (IsFolderMarkerAddressedAsAnotherBlob(blobItem.Name))
+                        {
+                            continue;
+                        }
+
+                        blobsToDelete.Add(container.GetBlobClient(blobItem.Name));
+                    }
                 }
                 else
                 {
-                    if (isFolder)
-                    {
-                        // Delete all blobs with the prefix (folder)
-                        var blobItems = container.GetBlobsAsync(BlobTraits.None, BlobStates.None, blobSearchPrefix, CancellationToken.None);
-                        await foreach (var blobItem in blobItems)
-                        {
-                            var blobClient = container.GetBlobClient(blobItem.Name);
-                            await blobClient.DeleteIfExistsAsync();
-                        }
-                    }
-                    else
-                    {
-                        // Delete only the exact file
-                        var blobClient = container.GetBlobClient(blobSearchPrefix);
-                        await blobClient.DeleteIfExistsAsync();
-                    }
+                    blobsToDelete.Add(container.GetBlobClient(path));
                 }
             }
 
+            // The blobs first: a blob in a container that is being deleted is refused with 409 ContainerBeingDeleted
+            foreach (var blob in blobsToDelete)
+            {
+                await blob.DeleteIfExistsAsync();
+            }
+
+            foreach (var container in containersToDelete)
+            {
+                await container.DeleteIfExistsAsync();
+            }
+
             await RaiseBlobDeletedEvent(urlsToDelete);
+        }
+
+        /// <summary>
+        /// The container a url to remove is in, and the blob or folder it names in it, or a null path for the container
+        /// itself. Read as every other operation reads it, so a "#" or "?" in a relative url is part of the blob name:
+        /// <c>c/f/a#b.csv</c> removes <c>f/a#b.csv</c>.
+        /// </summary>
+        private (BlobContainerClient Container, string Path, bool IsFolder) GetRemoveTarget(string url)
+        {
+            var isFolder = IsFolderUrl(url);
+
+            return (GetBlobContainerClient(url), GetBlobPathFromUrl(url, isFolder), isFolder);
+        }
+
+        /// <summary>
+        /// The prefix of the folder a folder url names, the name of the blob any other url names, or null when the url
+        /// names a container. A url naming the folder without a name, or a folder in it, is refused: <c>c//</c> is the
+        /// folder a blob named <c>/a.csv</c> is listed in. Read as container <c>c</c>, it would remove, move or copy the
+        /// whole container; and every name listed in it starts with a "/", which the SDK drops, so <c>c//x/</c> would
+        /// remove or move <c>x/a.csv</c> for the listed <c>/x/a.csv</c>.
+        /// </summary>
+        private string GetBlobPathFromUrl(string url, bool isFolder)
+        {
+            var path = isFolder ? GetDirectoryPathFromUrl(url) : GetFilePathFromUrl(url);
+
+            var namesFolderWithoutName = path is null
+                ? GetOutlineFromUrl(url).Length > 1
+                : isFolder && path.StartsWith(Delimiter[0]);
+
+            if (namesFolderWithoutName)
+            {
+                throw new ArgumentException($"The url '{WithoutQuery(url)}' names the folder without a name, or a folder in it, which cannot be addressed.", nameof(url));
+            }
+
+            return path;
         }
 
         protected virtual Task RaiseBlobDeletedEvent(string[] urls)
@@ -338,6 +382,8 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             if (!string.IsNullOrEmpty(folderUrl))
             {
                 var container = GetBlobContainerClient(folderUrl);
+                // Before the first request: c// would list the container's root again
+                var prefix = GetBlobPathFromUrl(folderUrl, isFolder: true);
 
                 if (await container.ExistsAsync())
                 {
@@ -352,7 +398,6 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
                         internalBaseUri.GetLeftPart(UriPartial.Path),
                         publicBaseUri.GetLeftPart(UriPartial.Path),
                         _publicBaseUri != null);
-                    var prefix = GetDirectoryPathFromUrl(folderUrl);
                     if (!string.IsNullOrEmpty(keyword))
                     {
                         //Only whole container list allow search by prefix
@@ -370,6 +415,17 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
                         // A hierarchical listing may return both virtual directories and blobs.
                         foreach (var blobHierarchyItem in blobPage.Values)
                         {
+                            // A name with a "." or ".." segment has no url to be listed under: Uri resolves the segment,
+                            // so "f/../x.csv" would be listed as "x.csv", and every operation refuses its url as written.
+                            // Nor has a blob named with a leading "/", which a keyword "/" lists at the root: the SDK
+                            // drops the "/", so "/a.csv" would be read, removed or moved as "a.csv". A folder named so
+                            // stays listed, since every operation refuses its url.
+                            if (HasDotSegment(blobHierarchyItem.IsPrefix ? blobHierarchyItem.Prefix : blobHierarchyItem.Blob.Name)
+                                || (!blobHierarchyItem.IsPrefix && blobHierarchyItem.Blob.Name.StartsWith(Delimiter[0])))
+                            {
+                                continue;
+                            }
+
                             if (blobHierarchyItem.IsPrefix)
                             {
                                 var folder = ConvertToBlobFolder(blobHierarchyItem, publicBaseUri, internalBaseUri, containerProperties.Value);
@@ -409,8 +465,9 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             var path = folder.Name;
             if (!string.IsNullOrEmpty(folder.ParentUrl))
             {
-                // Before Uri resolves them: "https://…/c/x/%2e%2e/%2e%2e/other" would create the folder in container "other"
-                ThrowIfUrlHasDotSegment(folder.ParentUrl);
+                // Before Uri resolves them, dot segments are refused: "https://…/c/x/%2e%2e/%2e%2e/other" would create
+                // the folder in container "other". So are a parent "c//" and a folder in it, as everywhere else.
+                GetBlobPathFromUrl(folder.ParentUrl, isFolder: true);
 
                 var parentUrl = folder.ParentUrl;
                 if (TryGetAbsoluteUri(folder.ParentUrl, out var parentUri))
@@ -423,19 +480,38 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
 
                     parentUrl = GetRelativeUrl(parentUri);
                 }
-                path = UrlHelperExtensions.Combine(parentUrl, folder.Name);
+                path = CombineFolderUrl(parentUrl, folder.Name);
             }
 
+            // Before the container is created, so a name refused here creates nothing
+            var directoryPath = GetDirectoryPathFromUrl(path);
             var container = await CreateContainerIfNotExists(path);
 
-            var directoryPath = GetDirectoryPathFromUrl(path);
             if (!string.IsNullOrEmpty(directoryPath))
             {
                 //Need upload empty blob because azure blob storage not support direct directory creation
                 using var stream = new MemoryStream(Array.Empty<byte>());
-                var keepFile = string.Join(Delimiter, directoryPath.TrimEnd(Delimiter[0]), ".keep");
+                var keepFile = string.Join(Delimiter, directoryPath.TrimEnd(Delimiter[0]), FolderMarkerName);
                 await container.GetBlockBlobClient(keepFile).UploadAsync(stream);
             }
+        }
+
+        /// <summary>
+        /// The url of a folder in a parent folder. <see cref="UrlHelperExtensions.Combine"/> trims every "/" from the end
+        /// of the parent, so <c>c/f//</c>, the folder a blob named <c>f//a.csv</c> is listed in, would lose its empty
+        /// segment and the folder would be created in <c>c/f/</c>. A relative url may end with a "\" instead, which it
+        /// splits at as well.
+        /// </summary>
+        private static string CombineFolderUrl(string parentUrl, string name)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                return parentUrl;
+            }
+
+            var separator = parentUrl.EndsWith(Delimiter[0]) || parentUrl.EndsWith('\\') ? string.Empty : Delimiter;
+
+            return parentUrl + separator + name.TrimStart(Delimiter[0]);
         }
 
         public virtual void Move(string srcUrl, string destUrl)
@@ -460,21 +536,9 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
 
         protected virtual Task MoveAsync(string oldUrl, string newUrl, bool isCopy = false)
         {
-            string oldPath;
-            string newPath;
             var isFolderRename = IsFolderUrl(oldUrl);
-
-            //if rename file
-            if (!isFolderRename)
-            {
-                oldPath = GetFilePathFromUrl(oldUrl);
-                newPath = GetFilePathFromUrl(newUrl);
-            }
-            else
-            {
-                oldPath = GetDirectoryPathFromUrl(oldUrl);
-                newPath = GetDirectoryPathFromUrl(newUrl);
-            }
+            var oldPath = GetBlobPathFromUrl(oldUrl, isFolderRename);
+            var newPath = GetBlobPathFromUrl(newUrl, isFolderRename);
 
             if (oldPath is null)
             {
@@ -504,9 +568,15 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
 
             await foreach (var blobItem in blobItems)
             {
-                // A file's name lists "report.csv.bak" beside "report.csv". The blobs under "report.csv/" stay, since a
-                // folder url without its "/" names its folder that way: vc-module-content copies a theme by such a url.
+                // A file's name lists "report.csv.bak" beside "report.csv", which is left out. The blobs under
+                // "report.csv/" are moved with it, since a folder url without its "/" names its folder that way:
+                // vc-module-content copies a theme by such a url.
                 if (!isFolderRename && blobItem.Name != oldPath && !blobItem.Name.StartsWith(oldPath + Delimiter, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (IsFolderMarkerAddressedAsAnotherBlob(blobItem.Name))
                 {
                     continue;
                 }
@@ -528,6 +598,13 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         {
             ThrowIfDotSegment(sourceName);
             ThrowIfDotSegment(targetName);
+
+            // CreateFolderAsync writes the marker without asking, so a list of allowed extensions without ".keep" would
+            // otherwise make every folder created in the Assets blade impossible to move or copy
+            if (IsFolderMarker(sourceName) && IsFolderMarker(targetName))
+            {
+                return;
+            }
 
             if (!await _fileExtensionService.IsExtensionAllowedAsync(targetName))
             {
@@ -553,7 +630,16 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
 
                 if (await sourceBlob.ExistsAsync())
                 {
-                    await (await target.StartCopyFromUriAsync(sourceBlob.Uri)).WaitForCompletionAsync();
+                    var copy = await target.StartCopyFromUriAsync(sourceBlob.Uri);
+                    await copy.WaitForCompletionAsync();
+
+                    // The operation completes on a failed or aborted copy too, without throwing, and the source would be
+                    // deleted with nothing in its place
+                    var copied = (await target.GetPropertiesAsync()).Value;
+                    if (copied.CopyId != copy.Id || copied.CopyStatus != CopyStatus.Success)
+                    {
+                        throw new PlatformException($"The blob '{sourceName}' was not copied to '{targetName}': the copy ended as {copied.CopyStatus}.");
+                    }
 
                     if (!isCopy)
                     {
@@ -565,9 +651,9 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
 
         private static void ValidateDestinationNotNestedInSource(string sourcePrefix, string destinationPrefix)
         {
-            // Reject a destination nested beneath the source. Otherwise MoveAsync re-lists its
-            // own freshly-written blobs (the listing is lazily paged while new blobs are being
-            // created under the same prefix) and copies without bound (resource/cost DoS).
+            // Reject a destination nested beneath the source. The source is listed in full before the first copy, but
+            // its blobs and their targets overlap: a target may be a source that a move deletes at the same time, and
+            // what the move leaves would depend on which copy runs first.
             if (IsDestinationNestedInSource(sourcePrefix, destinationPrefix))
             {
                 throw new PlatformException($"Invalid destination '{destinationPrefix}': cannot be nested within the source '{sourcePrefix}'.");
@@ -621,7 +707,9 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
                     $"A url signed by a service principal is valid for {MaxUserDelegationSasLifetime.TotalDays} days at most.");
             }
 
-            var blobName = GetFilePathFromUrl(blobUrl);
+            // With no blob name, the signature would cover the container's resource name rather than a blob's
+            var blobName = GetFilePathFromUrl(blobUrl)
+                ?? throw new ArgumentException($"The url '{WithoutQuery(blobUrl)}' names no blob to sign a url for.", nameof(blobUrl));
             var containerName = GetContainerNameFromUrl(blobUrl);
             var blobClient = GetBlobContainerClient(blobUrl)
                 .GetBlobClient(blobName);
@@ -855,7 +943,8 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             if (TryGetAbsoluteUri(url, out var absoluteUri))
             {
                 // Uri has turned a "\" written out into "/", so one here was encoded as "%5C". Azure Storage takes it
-                // as part of the blob name, and so does a relative url, which is split before it is decoded.
+                // as part of the blob name, and so does a relative url, which is split before it is decoded. A container
+                // name holding one is refused.
                 return SplitOutline(Uri.UnescapeDataString(GetPathFromContainer(absoluteUri)), _absoluteUrlSeparators);
             }
 
@@ -900,7 +989,24 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             // An absolute url's path is decoded before it is split: "https://account/..%2Fother/a.csv" names container ".."
             ThrowIfDotSegment(containerName);
 
+            // The SDK escapes only a "%" in a container name, and its uri builder turns a "\" into a delimiter, so
+            // "https://account/c%5Cx/a.csv" would address another container. An empty name addresses the account.
+            if (!IsContainerName(containerName))
+            {
+                throw new ArgumentException($"The url '{WithoutQuery(url)}' names no valid container: a container name holds lowercase letters, digits and hyphens.", nameof(url));
+            }
+
             return containerName;
+        }
+
+        /// <summary>
+        /// A name of the characters Azure Storage allows in a container name, or one of its reserved containers. Its length
+        /// and the placement of hyphens are left to the storage, which refuses a name that breaks them.
+        /// </summary>
+        private static bool IsContainerName(string name)
+        {
+            return name is "$root" or "$web" or "$logs"
+                || (name.Length > 0 && name.All(x => x is (>= 'a' and <= 'z') or (>= '0' and <= '9') or '-'));
         }
 
         private string GetDirectoryPathFromUrl(string url)
@@ -917,6 +1023,13 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             var result = string.Join(Delimiter, GetOutlineFromUrl(url).Skip(1).ToArray());
             var filePath = !string.IsNullOrEmpty(result) ? DecodeBlobPath(url, result) : null;
             ThrowIfDotSegment(filePath);
+
+            // The SDK drops a trailing "/" from a blob name, so "c/f/a.exe%2F" would pass the extension check as
+            // "f/a.exe/" and be written as "f/a.exe"
+            if (filePath is not null && filePath.EndsWith(Delimiter[0]))
+            {
+                throw new ArgumentException($"The url '{WithoutQuery(url)}' names a blob ending with a '/', which the storage would address without it.", nameof(url));
+            }
 
             return filePath;
         }
@@ -940,11 +1053,21 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             return blobName[(blobName.LastIndexOf(Delimiter[0]) + 1)..];
         }
 
+        private static bool IsFolderMarker(string blobName)
+        {
+            return GetBlobFileName(blobName) == FolderMarkerName;
+        }
+
         /// <summary>
-        /// A blob name as a url path, which <see cref="DecodeBlobPath"/> reads back as that name. Only what a url would
-        /// read otherwise is escaped: a "%" as the start of an escape, a "#" or "?" as the end of the path, a "\" as a
-        /// delimiter. Any other name keeps the url it was always listed under.
+        /// A listed name ending with a "/": a folder marker such as VirtoCommerce 2.x wrote. The SDK drops the "/", so it
+        /// would be removed or moved as the blob <c>f</c> beside its folder <c>f/</c>. It is left in place, and with it
+        /// its folder stays listed.
         /// </summary>
+        private static bool IsFolderMarkerAddressedAsAnotherBlob(string blobName)
+        {
+            return blobName.EndsWith(Delimiter[0]);
+        }
+
         /// <summary>
         /// The url of a listed name under its container's url.
         /// </summary>
@@ -963,13 +1086,24 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             return "./" + name;
         }
 
+        /// <summary>
+        /// A blob name as a url path, which <see cref="DecodeBlobPath"/> reads back as that name. Only what a url would
+        /// read otherwise is escaped: a "%" as the start of an escape, a "#" or "?" as the end of the path, a "\" as a
+        /// delimiter, and the whitespace <see cref="Uri"/> trims from the end of a url, so <c>report.csv </c> is not
+        /// listed under the url of <c>report.csv</c>. Any other name keeps the url it was always listed under: a space or
+        /// tab inside a name was escaped by <see cref="Uri"/> to the same url already.
+        /// </summary>
         private static string EscapeBlobName(string name)
         {
             return name
                 .Replace("%", "%25")
                 .Replace("#", "%23")
                 .Replace("?", "%3F")
-                .Replace("\\", "%5C");
+                .Replace("\\", "%5C")
+                .Replace(" ", "%20")
+                .Replace("\t", "%09")
+                .Replace("\r", "%0D")
+                .Replace("\n", "%0A");
         }
 
         private static void ThrowIfUrlHasDotSegment(string url)
@@ -1021,10 +1155,15 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         /// </summary>
         private static void ThrowIfDotSegment(string path)
         {
-            if (path is not null && path.Split(_relativeUrlSeparators).Any(x => Uri.UnescapeDataString(x) is "." or ".."))
+            if (HasDotSegment(path))
             {
                 throw new ArgumentException($"The blob path '{WithoutQuery(path)}' has a '.' or '..' segment, which would address a different blob or container.");
             }
+        }
+
+        private static bool HasDotSegment(string path)
+        {
+            return path is not null && path.Split(_relativeUrlSeparators).Any(x => Uri.UnescapeDataString(x) is "." or "..");
         }
 
         private static string GetParentUrl(Uri baseUri, string blobPrefix)

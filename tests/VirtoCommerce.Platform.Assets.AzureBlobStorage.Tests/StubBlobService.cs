@@ -7,6 +7,8 @@ using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Web;
+using System.Xml;
 using System.Xml.Linq;
 using Microsoft.Extensions.Options;
 using Moq;
@@ -94,6 +96,52 @@ internal sealed class StubBlobService : IDisposable
         });
     }
 
+    /// <summary>
+    /// Lists the given blobs that start with the listing's prefix, and finds the container. A blob is found while it
+    /// exists: one of the given names, written by a copy, not yet deleted. A copy ends at once, with the given status.
+    /// Container <c>c</c> only, host-style.
+    /// </summary>
+    public static StubBlobService Storing(string[] blobNames, string copyStatus = "success")
+    {
+        var existing = new ConcurrentDictionary<string, bool>(blobNames.Select(x => KeyValuePair.Create("/c/" + x, true)));
+        // The SDK polls the target's properties until a copy of the id it started is no longer pending
+        var copyDone = new Dictionary<string, string> { ["x-ms-copy-id"] = "1", ["x-ms-copy-status"] = copyStatus };
+
+        return new StubBlobService(x =>
+        {
+            var parts = x.Split(' ');
+            var target = parts[1];
+
+            // A request for a blob has no query; a listing or a container request has one
+            if (target.Contains('?', StringComparison.Ordinal))
+            {
+                if (target.Contains("comp=list", StringComparison.Ordinal))
+                {
+                    var prefix = HttpUtility.ParseQueryString(target[target.IndexOf('?')..]).Get("prefix") ?? string.Empty;
+
+                    return new StubResponse(HttpStatusCode.OK, Body: ListBlobsXml(blobNames.Where(name => name.StartsWith(prefix, StringComparison.Ordinal)).ToArray(), []));
+                }
+
+                return new StubResponse(parts[0] == "DELETE" ? HttpStatusCode.Accepted : HttpStatusCode.OK);
+            }
+
+            var path = Uri.UnescapeDataString(target);
+
+            switch (parts[0])
+            {
+                case "HEAD" when existing.ContainsKey(path):
+                    return new StubResponse(HttpStatusCode.OK, Headers: copyDone);
+                case "PUT":
+                    existing[path] = true;
+                    return new StubResponse(HttpStatusCode.Accepted, Headers: copyDone);
+                case "DELETE" when existing.TryRemove(path, out _):
+                    return new StubResponse(HttpStatusCode.Accepted);
+                default:
+                    return new StubResponse(HttpStatusCode.NotFound, "BlobNotFound");
+            }
+        });
+    }
+
     public int Port { get; }
 
     public string BlobEndpoint => $"http://127.0.0.1:{Port}/devstoreaccount1";
@@ -113,12 +161,19 @@ internal sealed class StubBlobService : IDisposable
     /// </summary>
     public ConcurrentQueue<string> RequestLines { get; } = new();
 
-    public AzureBlobProvider CreateProvider(bool hostStyle = false, string publicUrl = null)
+    /// <summary>
+    /// The path of the <c>x-ms-copy-source</c> header of each copy request, with its request line's target:
+    /// <c>/c/g/a.csv &lt;- /c/f/a.csv</c>.
+    /// </summary>
+    public ConcurrentQueue<string> Copies { get; } = new();
+
+    /// <param name="isExtensionAllowed">Asked with each path the provider checks; every extension is allowed when null.</param>
+    public AzureBlobProvider CreateProvider(bool hostStyle = false, string publicUrl = null, Func<string, bool> isExtensionAllowed = null)
     {
         var fileExtensionService = new Mock<IFileExtensionService>();
         fileExtensionService
             .Setup(x => x.IsExtensionAllowedAsync(It.IsAny<string>()))
-            .ReturnsAsync(true);
+            .ReturnsAsync((string x) => isExtensionAllowed?.Invoke(x) ?? true);
         var options = new AzureBlobOptions
         {
             ConnectionString = hostStyle ? HostStyleConnectionString : ConnectionString,
@@ -150,11 +205,20 @@ internal sealed class StubBlobService : IDisposable
                 new XElement("BlobType", "BlockBlob"))));
         var folders = folderPrefixes.Select(x => new XElement("BlobPrefix", new XElement("Name", x)));
 
-        return new XElement("EnumerationResults",
+        var results = new XElement("EnumerationResults",
             new XAttribute("ServiceEndpoint", "http://localhost/"),
             new XAttribute("ContainerName", "c"),
             new XElement("Blobs", blobs.Concat(folders)),
-            new XElement("NextMarker")).ToString();
+            new XElement("NextMarker"));
+
+        // A reader takes a CR written out for a line break and reads it as a LF, so a name ending with one is written as an entity
+        var xml = new StringBuilder();
+        using (var writer = XmlWriter.Create(xml, new XmlWriterSettings { OmitXmlDeclaration = true, NewLineHandling = NewLineHandling.Entitize }))
+        {
+            results.WriteTo(writer);
+        }
+
+        return xml.ToString();
     }
 
     private async Task AcceptAsync(TcpListener listener)
@@ -189,6 +253,12 @@ internal sealed class StubBlobService : IDisposable
 
             var requestLine = request[..requestLineEnd];
             RequestLines.Enqueue(requestLine);
+
+            var copySource = request.Split("\r\n").FirstOrDefault(x => x.StartsWith("x-ms-copy-source:", StringComparison.OrdinalIgnoreCase));
+            if (copySource is not null)
+            {
+                Copies.Enqueue($"{requestLine.Split(' ')[1]} <- {new Uri(copySource["x-ms-copy-source:".Length..].Trim()).AbsolutePath}");
+            }
 
             var answer = _respond(requestLine);
             var body = answer.Body is null ? [] : Encoding.UTF8.GetBytes(answer.Body);

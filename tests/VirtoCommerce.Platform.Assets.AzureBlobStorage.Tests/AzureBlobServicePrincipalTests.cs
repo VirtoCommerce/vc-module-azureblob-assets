@@ -211,6 +211,18 @@ public class AzureBlobServicePrincipalTests
         Assert.Equal(SasProtocol.Https, new BlobUriBuilder(new Uri(servicePrincipalUrl)).Sas.Protocol);
     }
 
+    // With no blob name, the signature would cover the container's resource name rather than a blob's. A folder without a
+    // name ("mycontainer//") names no blob either.
+    [Theory]
+    [InlineData("mycontainer")]
+    [InlineData("mycontainer/")]
+    [InlineData("mycontainer//")]
+    [InlineData("https://myaccount.blob.core.windows.net/mycontainer/")]
+    public void GenerateSasUrl_UrlNamingNoBlob_Throws(string url)
+    {
+        Assert.Throws<ArgumentException>(() => CreateProvider(_accountKeyConnectionString).GenerateSasUrl(url, TimeSpan.FromDays(1)));
+    }
+
     [Fact]
     public void GenerateSasUrl_HttpEndpoint_SignsForHttpAsWell()
     {

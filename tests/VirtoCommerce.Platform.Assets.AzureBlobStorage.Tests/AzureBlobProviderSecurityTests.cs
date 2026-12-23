@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Net;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Options;
@@ -13,8 +14,8 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Tests;
 
 /// <summary>
 /// VCST-6016 (Defect 5): Move/Copy must reject a destination prefix nested beneath the
-/// source. Otherwise the lazily-paged blob enumeration re-lists its own freshly-written
-/// output and copies without bound (unbounded resource consumption / cost DoS).
+/// source. The source's blobs and their targets overlap, so a target may be a source that a
+/// move deletes at the same time, and what the move leaves would depend on which copy runs first.
 /// A blob url must not reach outside the container it names through a "." or ".." segment.
 /// </summary>
 public class AzureBlobProviderSecurityTests
@@ -134,20 +135,104 @@ public class AzureBlobProviderSecurityTests
         Assert.DoesNotContain(storage.RequestLines, x => x.Contains("comp=list", StringComparison.Ordinal));
     }
 
+    // A listed name with a "." or ".." segment has no url: Uri resolves the segment, so "f/.." would be listed under the
+    // url of folder "c/", and a folder "f/../" would make the whole listing throw. Listed by "/", a name in folder "f/"
+    // holds no further "/" unless it is a folder.
+    [Theory]
+    [InlineData("f/..", null)]
+    [InlineData("f/.", null)]
+    [InlineData("f/%2e%2e", null)]
+    [InlineData(null, "f/../")]
+    [InlineData(null, "f/./")]
+    public async Task SearchAsync_ListedNameWithDotSegment_IsLeftOut(string blobName, string folderPrefix)
+    {
+        using var storage = StubBlobService.Listing(blobName is null ? ["f/a.csv"] : ["f/a.csv", blobName], folderPrefix is null ? [] : [folderPrefix]);
+
+        var result = await storage.CreateProvider(hostStyle: true).SearchAsync("c/f/", keyword: null);
+
+        Assert.Equal("a.csv", Assert.Single(result.Results).Name);
+    }
+
     [Theory]
     [InlineData("c/x/../../other")]
     [InlineData("c/x/%2e%2e/%2E%2E/other")]
     [InlineData("c/x/%252e%252e/%252e%252e/other")]
-    public async Task CreateFolderAsync_WhenParentUrlHasDotSegment_UploadsNothing(string parentUrl)
+    public async Task CreateFolderAsync_WhenParentUrlHasDotSegment_SendsNoRequest(string parentUrl)
     {
-        // The container is looked up before the folder's path is read, so a request may precede the refusal
         using var storage = new StubBlobService(HttpStatusCode.OK, errorCode: null);
         var provider = storage.CreateProvider();
 
         var exception = await Record.ExceptionAsync(() => provider.CreateFolderAsync(new BlobFolder { ParentUrl = parentUrl, Name = "new" }));
 
         Assert.IsType<ArgumentException>(exception);
-        Assert.DoesNotContain(storage.RequestLines, x => x.StartsWith("PUT ", StringComparison.Ordinal));
+        Assert.Empty(storage.RequestLines);
+    }
+
+    // The SDK drops a trailing "/" from a blob name: "f/a.exe/" passes a list of refused extensions, and "f/a.exe" would be
+    // written. An absolute url's path is decoded before it is split, so its last "/" reads as a folder url's.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OpenWriteAsync_NameEndingWithAnEncodedDelimiter_ThrowsBeforeAnyRequest(bool absolute)
+    {
+        using var storage = new StubBlobService(HttpStatusCode.OK, errorCode: null);
+        var provider = storage.CreateProvider(hostStyle: true, isExtensionAllowed: x => Path.GetExtension(x) != ".exe");
+        var url = absolute ? $"{storage.HostStyleBlobEndpoint}/c/f/a.exe%2F%2F" : "c/f/a.exe%2F";
+
+        await Assert.ThrowsAsync<ArgumentException>(() => provider.OpenWriteAsync(url));
+
+        Assert.Empty(storage.RequestLines);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MoveAsync_ToANameEndingWithAnEncodedDelimiter_ThrowsBeforeAnyRequest(bool isCopy)
+    {
+        using var storage = StubBlobService.Storing(["f/a.csv"]);
+        var provider = storage.CreateProvider(hostStyle: true, isExtensionAllowed: x => Path.GetExtension(x) != ".exe");
+
+        await Assert.ThrowsAsync<ArgumentException>(() => isCopy ? provider.CopyAsync("c/f/a.csv", "c/f/a.exe%2F") : provider.MoveAsyncPublic("c/f/a.csv", "c/f/a.exe%2F"));
+
+        Assert.Empty(storage.RequestLines);
+    }
+
+    // The SDK turns a "\" in a container name into a delimiter, and an empty name addresses the account
+    [Theory]
+    [InlineData("/c%5Cx")]
+    [InlineData("/c%5Cx/a.csv")]
+    [InlineData("//f/a.csv")]
+    [InlineData("/C/a.csv")]
+    public async Task RemoveAsync_UrlNamingNoValidContainer_ThrowsBeforeAnyRequest(string path)
+    {
+        using var storage = new StubBlobService(HttpStatusCode.OK, errorCode: null);
+
+        await Assert.ThrowsAsync<ArgumentException>(() => storage.CreateProvider(hostStyle: true).RemoveAsync([storage.HostStyleBlobEndpoint + path]));
+
+        Assert.Empty(storage.RequestLines);
+    }
+
+    [Fact]
+    public async Task GetBlobInfoAsync_UrlNamingNoValidContainer_ThrowsBeforeAnyRequest()
+    {
+        using var storage = new StubBlobService(HttpStatusCode.OK, errorCode: null);
+
+        await Assert.ThrowsAsync<ArgumentException>(() => storage.CreateProvider(hostStyle: true).GetBlobInfoAsync($"{storage.HostStyleBlobEndpoint}/c%5Cx/a.csv"));
+
+        Assert.Empty(storage.RequestLines);
+    }
+
+    // The name is read once it is combined with the parent: a container would be created for a folder then refused
+    [Fact]
+    public async Task CreateFolderAsync_NameWithDotSegment_CreatesNoContainer()
+    {
+        using var storage = new StubBlobService(HttpStatusCode.NotFound, "ContainerNotFound");
+        var provider = storage.CreateProvider();
+
+        var exception = await Record.ExceptionAsync(() => provider.CreateFolderAsync(new BlobFolder { ParentUrl = "c/", Name = "x%2F.." }));
+
+        Assert.IsType<ArgumentException>(exception);
+        Assert.Empty(storage.RequestLines);
     }
 
     [Fact]

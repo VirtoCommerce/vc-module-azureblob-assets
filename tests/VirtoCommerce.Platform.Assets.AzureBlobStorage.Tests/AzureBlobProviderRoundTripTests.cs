@@ -34,11 +34,15 @@ public class AzureBlobProviderRoundTripTests
         PublicWithPathAndQuery,
     }
 
-    // Names a url reads otherwise ("%", "#", "?", "\", "+", a space), a name Windows splits (":"), and names a url
-    // reads as they are
+    // Names a url reads otherwise ("%", "#", "?", "\", "+", a space), names ending with whitespace Uri trims from the end
+    // of a url, a name Windows splits (":"), and names a url reads as they are
     private static readonly string[] _names =
     [
         "a b.csv",
+        "report.csv ",
+        "report.csv\t",
+        "report.csv\r",
+        "report.csv\n",
         "a+b.csv",
         "a%20b.csv",
         "a%2520b.csv",
@@ -305,6 +309,25 @@ public class AzureBlobProviderRoundTripTests
         await Assert.ThrowsAsync<RequestFailedException>(() => CreateProvider(storage, form).CreateFolderAsync(new BlobFolder { Name = "new", ParentUrl = url }));
 
         Assert.Equal(expectedKeepFile, storage.RequestLines.Last());
+    }
+
+    public static TheoryData<UrlForm> Forms()
+    {
+        return new TheoryData<UrlForm>(Enum.GetValues<UrlForm>());
+    }
+
+    // A blob name may start with a "/", which lists a folder named "" at the container's root. Read as the container,
+    // its url would delete the whole container.
+    [Theory]
+    [MemberData(nameof(Forms))]
+    public async Task RemoveAsync_ListedUrlOfARootFolderNamedEmpty_ThrowsBeforeAnyRequest(UrlForm form)
+    {
+        using var storage = StubBlobService.Listing([], ["/"]);
+        var url = await ListedFolderUrlAsync(storage, form, "c/");
+
+        await Assert.ThrowsAsync<ArgumentException>(() => CreateProvider(storage, form).RemoveAsync([url]));
+
+        Assert.Empty(storage.RequestLines);
     }
 
     private static AzureBlobProvider CreateProvider(StubBlobService storage, UrlForm form)

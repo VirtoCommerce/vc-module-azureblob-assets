@@ -46,6 +46,38 @@ public class AzureBlobProviderCreateFolderTests
         AssertKeepFileUploadedTo(storage, "/devstoreaccount1/container/child/.keep");
     }
 
+    // A blob name may start with a "/", which lists a folder named "" at the container's root. Combined with the name,
+    // its url would lose the empty segment and the folder would be created at the root.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CreateFolderAsync_ParentUrlOfARootFolderNamedEmpty_ThrowsBeforeAnyRequest(bool absolute)
+    {
+        using var storage = new StubBlobService(HttpStatusCode.OK, errorCode: null);
+        var provider = storage.CreateProvider(hostStyle: true);
+        var parentUrl = absolute ? $"{storage.HostStyleBlobEndpoint}/c//" : "c//";
+
+        await Assert.ThrowsAsync<ArgumentException>(() => provider.CreateFolderAsync(new BlobFolder { Name = "child", ParentUrl = parentUrl }));
+
+        Assert.Empty(storage.RequestLines);
+    }
+
+    // "c/f//" is the folder a blob named "f//a.csv" is listed in: its empty segment is kept. A relative url may end with
+    // a "\", which names folder "f" as a "/" would.
+    [Theory]
+    [InlineData("c/f//", "/c/f//child/.keep")]
+    [InlineData("c/f\\", "/c/f/child/.keep")]
+    [InlineData("c/f", "/c/f/child/.keep")]
+    public async Task CreateFolderAsync_ParentUrlEndingWithDelimiters_CreatesTheFolderInThatParent(string parentUrl, string expectedKeepFile)
+    {
+        using var storage = new StubBlobService(HttpStatusCode.OK, errorCode: null);
+        var provider = storage.CreateProvider(hostStyle: true);
+
+        await CreateFolderAsync(provider, parentUrl);
+
+        AssertKeepFileUploadedTo(storage, expectedKeepFile);
+    }
+
     // Uri resolves the segments, encoded ones included, so the folder would be created in container "other"
     [Theory]
     [InlineData("/c/x/%2e%2e/%2e%2e/other")]
