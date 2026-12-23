@@ -415,13 +415,7 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
                         // A hierarchical listing may return both virtual directories and blobs.
                         foreach (var blobHierarchyItem in blobPage.Values)
                         {
-                            // A name with a "." or ".." segment has no url to be listed under: Uri resolves the segment,
-                            // so "f/../x.csv" would be listed as "x.csv", and every operation refuses its url as written.
-                            // Nor has a blob named with a leading "/", which a keyword "/" lists at the root: the SDK
-                            // drops the "/", so "/a.csv" would be read, removed or moved as "a.csv". A folder named so
-                            // stays listed, since every operation refuses its url.
-                            if (HasDotSegment(blobHierarchyItem.IsPrefix ? blobHierarchyItem.Prefix : blobHierarchyItem.Blob.Name)
-                                || (!blobHierarchyItem.IsPrefix && blobHierarchyItem.Blob.Name.StartsWith(Delimiter[0])))
+                            if (HasNoUrlToBeListedUnder(blobHierarchyItem))
                             {
                                 continue;
                             }
@@ -1005,8 +999,12 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         /// </summary>
         private static bool IsContainerName(string name)
         {
-            return name is "$root" or "$web" or "$logs"
-                || (name.Length > 0 && name.All(x => x is (>= 'a' and <= 'z') or (>= '0' and <= '9') or '-'));
+            if (name is "$root" or "$web" or "$logs")
+            {
+                return true;
+            }
+
+            return name.Length > 0 && name.All(x => char.IsAsciiLetterLower(x) || char.IsAsciiDigit(x) || x == '-');
         }
 
         private string GetDirectoryPathFromUrl(string url)
@@ -1066,6 +1064,22 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         private static bool IsFolderMarkerAddressedAsAnotherBlob(string blobName)
         {
             return blobName.EndsWith(Delimiter[0]);
+        }
+
+        /// <summary>
+        /// A name with a "." or ".." segment has no url to be listed under: Uri resolves the segment, so <c>f/../x.csv</c>
+        /// would be listed as <c>x.csv</c>, and every operation refuses its url as written. Nor has a blob named with a
+        /// leading "/", which a keyword "/" lists at the root: the SDK drops the "/", so <c>/a.csv</c> would be read,
+        /// removed or moved as <c>a.csv</c>. A folder named so stays listed, since every operation refuses its url.
+        /// </summary>
+        private static bool HasNoUrlToBeListedUnder(BlobHierarchyItem item)
+        {
+            if (item.IsPrefix)
+            {
+                return HasDotSegment(item.Prefix);
+            }
+
+            return HasDotSegment(item.Blob.Name) || item.Blob.Name.StartsWith(Delimiter[0]);
         }
 
         /// <summary>
