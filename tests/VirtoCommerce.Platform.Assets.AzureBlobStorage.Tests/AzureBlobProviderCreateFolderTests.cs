@@ -46,6 +46,52 @@ public class AzureBlobProviderCreateFolderTests
         AssertKeepFileUploadedTo(storage, "/devstoreaccount1/container/child/.keep");
     }
 
+    // A blob name may start with a "/", which lists a folder named "" at the container's root. Combined with the name,
+    // its url would lose the empty segment and the folder would be created at the root.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CreateFolderAsync_ParentUrlOfARootFolderNamedEmpty_ThrowsBeforeAnyRequest(bool absolute)
+    {
+        using var storage = new StubBlobService(HttpStatusCode.OK, errorCode: null);
+        var provider = storage.CreateProvider(hostStyle: true);
+        var parentUrl = absolute ? $"{storage.HostStyleBlobEndpoint}/c//" : "c//";
+
+        await Assert.ThrowsAsync<ArgumentException>(() => provider.CreateFolderAsync(new BlobFolder { Name = "child", ParentUrl = parentUrl }));
+
+        Assert.Empty(storage.RequestLines);
+    }
+
+    // "c/f//" is the folder a blob named "f//a.csv" is listed in: its empty segment is kept. A relative url may end with
+    // a "\", which names folder "f" as a "/" would.
+    [Theory]
+    [InlineData("c/f//", "/c/f//child/.keep")]
+    [InlineData("c/f\\", "/c/f/child/.keep")]
+    [InlineData("c/f", "/c/f/child/.keep")]
+    public async Task CreateFolderAsync_ParentUrlEndingWithDelimiters_CreatesTheFolderInThatParent(string parentUrl, string expectedKeepFile)
+    {
+        using var storage = new StubBlobService(HttpStatusCode.OK, errorCode: null);
+        var provider = storage.CreateProvider(hostStyle: true);
+
+        await CreateFolderAsync(provider, parentUrl);
+
+        AssertKeepFileUploadedTo(storage, expectedKeepFile);
+    }
+
+    // Uri resolves the segments, encoded ones included, so the folder would be created in container "other"
+    [Theory]
+    [InlineData("/c/x/%2e%2e/%2e%2e/other")]
+    [InlineData("/c/x/../../other")]
+    public async Task CreateFolderAsync_ParentUrlWithDotSegments_ThrowsBeforeAnyRequest(string parentPath)
+    {
+        using var storage = new StubBlobService(HttpStatusCode.OK, errorCode: null);
+        var provider = storage.CreateProvider(hostStyle: true);
+
+        await Assert.ThrowsAsync<ArgumentException>(() => provider.CreateFolderAsync(new BlobFolder { Name = "child", ParentUrl = storage.HostStyleBlobEndpoint + parentPath }));
+
+        Assert.Empty(storage.RequestLines);
+    }
+
     [Fact]
     public async Task CreateFolderAsync_WhenParentUrlIsOnBlobHost_CreatesFolderInParentContainer()
     {
@@ -81,6 +127,17 @@ public class AzureBlobProviderCreateFolderTests
         {
             // The stub answers every request alike, so the upload may be refused; the request it sent is what counts
         }
+    }
+
+    // A fragment is no part of the path: the parent "…/c/f#x" is checked as the folder "f/", which the folder goes in
+    [Fact]
+    public async Task CreateFolderAsync_ParentUrlWithAFragment_CreatesTheFolderInThatParent()
+    {
+        using var storage = new StubBlobService(HttpStatusCode.OK, errorCode: null);
+
+        await CreateFolderAsync(storage.CreateProvider(hostStyle: true), $"{storage.HostStyleBlobEndpoint}/c/f#x");
+
+        AssertKeepFileUploadedTo(storage, "/c/f/child/.keep");
     }
 
     private static void AssertKeepFileUploadedTo(StubBlobService storage, string requestPath)
