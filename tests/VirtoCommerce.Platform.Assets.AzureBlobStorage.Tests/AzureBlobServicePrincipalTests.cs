@@ -170,6 +170,31 @@ public class AzureBlobServicePrincipalTests
         Assert.False(exception.Message.Contains("sig=", StringComparison.Ordinal), refused);
     }
 
+    // Given an absolute url on another host, such as a product image on a vendor's site, the url keeps its own query and
+    // is not handed the token of the SAS connection or of the public url
+    [Theory]
+    [InlineData(null)]
+    [InlineData("http://cdn.example.com/static?token=abc")]
+    public void GetAbsoluteUrl_AbsoluteUrlOnAnotherHost_IsReturnedWithoutTheToken(string publicUrl)
+    {
+        using var storage = StubBlobService.Listing([]);
+        var provider = storage.CreateProvider(publicUrl: publicUrl, connectionString: storage.HostStyleSasConnectionString);
+
+        Assert.Equal("https://vendor.example.com/a.jpg?v=2", provider.GetAbsoluteUrl("https://vendor.example.com/a.jpg?v=2"));
+    }
+
+    [Fact]
+    public void GetAbsoluteUrl_AbsoluteUrlOnTheSasConnection_GetsItsToken()
+    {
+        using var storage = StubBlobService.Listing([]);
+        var provider = storage.CreateProvider(connectionString: storage.HostStyleSasConnectionString);
+
+        var url = provider.GetAbsoluteUrl($"{storage.HostStyleBlobEndpoint}/c/a.jpg");
+
+        Assert.StartsWith($"{storage.HostStyleBlobEndpoint}/c/a.jpg?", url, StringComparison.Ordinal);
+        Assert.Contains("sig=c2ln", url, StringComparison.Ordinal);
+    }
+
     // A relative url reads a "?" as part of the name, so a token a caller appended to it is in the name a message shows
     [Theory]
     [InlineData("a copy that fails")]

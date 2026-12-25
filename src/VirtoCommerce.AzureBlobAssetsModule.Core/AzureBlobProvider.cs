@@ -1371,12 +1371,20 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         {
             var result = GetAbsoluteUri(baseUri, inputUrl);
 
-            if (!string.IsNullOrEmpty(query))
+            // The query of the base, such as the token of a SAS connection or of a public url, goes only to a url on that
+            // base: an absolute url given for another host is returned as it is, so the token is not handed to that host
+            if (!string.IsNullOrEmpty(query) && IsOnBase(baseUri, result))
             {
                 result = new UriBuilder(result) { Query = query }.Uri;
             }
 
             return result;
+        }
+
+        // By scheme, host, port and path, as FindRelativeUrlBaseUri matches a url to its base
+        private static bool IsOnBase(string baseUri, Uri uri)
+        {
+            return new Uri(baseUri.EndsWith(Delimiter) ? baseUri : baseUri + Delimiter).IsBaseOf(uri);
         }
 
         private static Uri GetAbsoluteUri(string baseUri, string inputUrl)
