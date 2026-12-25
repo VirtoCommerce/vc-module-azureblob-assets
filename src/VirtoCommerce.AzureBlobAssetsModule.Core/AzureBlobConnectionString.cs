@@ -24,13 +24,7 @@ public static class AzureBlobConnectionString
     /// </remarks>
     public static BlobServiceClient CreateServiceClient(string connectionString)
     {
-        return CreateServiceClient(connectionString, out _);
-    }
-
-    internal static BlobServiceClient CreateServiceClient(string connectionString, out bool isServicePrincipal)
-    {
         var servicePrincipal = ParseServicePrincipal(connectionString);
-        isServicePrincipal = servicePrincipal is not null;
         if (servicePrincipal is null)
         {
             return new BlobServiceClient(connectionString);

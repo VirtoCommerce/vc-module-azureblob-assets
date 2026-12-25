@@ -54,6 +54,7 @@ public class AzureBlobProviderRoundTripTests
         "a:b.csv",
         "a&b=c;d.csv",
         "a(1)[2].csv",
+        "a!$'*,@.csv",
         "\u00fc.csv",
     ];
 
@@ -162,6 +163,22 @@ public class AzureBlobProviderRoundTripTests
 
         Assert.Equal(name, Assert.Single(result.Results.OfType<BlobInfo>()).Name);
         Assert.Equal(name, Assert.Single(result.Results.OfType<BlobFolder>()).Name);
+    }
+
+    // One blob, one url: vc-module-content keys a search document by the url GetBlobInfoAsync gives and deletes it by the
+    // listed one, so with two urls the document of a deleted blob stayed in the index
+    [Theory]
+    [MemberData(nameof(NamesInEachForm))]
+    public async Task GetBlobInfoAsync_ListedBlobUrl_AnswersWithTheUrlsItIsListedUnder(string name, UrlForm form)
+    {
+        using var storage = StubBlobService.ListingAndFinding([$"f/{name}"]);
+        var provider = CreateProvider(storage, form);
+        var listed = Assert.IsType<BlobInfo>(Assert.Single((await provider.SearchAsync("c/f/", keyword: null)).Results));
+
+        var blobInfo = await provider.GetBlobInfoAsync(form == UrlForm.Relative ? listed.RelativeUrl : listed.Url);
+
+        Assert.Equal(listed.Url, blobInfo.Url);
+        Assert.Equal(listed.RelativeUrl, blobInfo.RelativeUrl);
     }
 
     // The url GetBlobInfoAsync answers with goes back to the provider as one the listing built

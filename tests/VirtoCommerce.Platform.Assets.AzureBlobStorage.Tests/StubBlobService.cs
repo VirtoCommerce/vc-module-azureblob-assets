@@ -97,6 +97,18 @@ internal sealed class StubBlobService : IDisposable
     }
 
     /// <summary>
+    /// Lists the given blobs for any listing request, and finds the container and any blob.
+    /// </summary>
+    public static StubBlobService ListingAndFinding(string[] blobNames)
+    {
+        var listing = ListBlobsXml(blobNames, []);
+
+        return new StubBlobService(x => x.Contains("comp=list", StringComparison.Ordinal)
+            ? new StubResponse(HttpStatusCode.OK, Body: listing)
+            : new StubResponse(HttpStatusCode.OK));
+    }
+
+    /// <summary>
     /// Lists the given blobs that start with the listing's prefix, and finds the container. A blob is found while it
     /// exists: one of the given names, written by a copy, not yet deleted. A copy ends at once, with the given status,
     /// which the blob it wrote then reports. A given blob reports no copy, or a failed one when it is named in

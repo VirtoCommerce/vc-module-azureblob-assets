@@ -1,6 +1,4 @@
 using System;
-using System.Collections.Generic;
-using System.Linq;
 using System.Threading.Tasks;
 using Xunit;
 
@@ -15,18 +13,33 @@ public class AzureBlobProviderHashAndQueryTests
 {
     private const string PublicUrlWithAToken = "http://cdn.example.com/static?token=abc";
 
-    public static IEnumerable<object[]> NamesStartingWithAHashOrQuery()
-    {
-        var names = new[]
-        {
-            ("c/f/?1.csv", "/c/f/%3F1.csv"),
-            ("c/f/#1.csv", "/c/f/%231.csv"),
-            ("c/?1.csv", "/c/%3F1.csv"),
-            ("c/f/..?1.csv", "/c/f/..%3F1.csv"),
-            ("c\\f\\?1.csv", "/c/f/%3F1.csv"),
-        };
+    private static readonly string[] _connections = ["plain", "sas", "public"];
 
-        return new[] { "plain", "sas", "public" }.SelectMany(connection => names.Select(x => new object[] { connection, x.Item1, x.Item2 }));
+    private static readonly (string RelativeUrl, string RequestPath)[] _namesStartingWithAHashOrQuery =
+    [
+        ("c/f/?1.csv", "/c/f/%3F1.csv"),
+        ("c/f/#1.csv", "/c/f/%231.csv"),
+        ("c/?1.csv", "/c/%3F1.csv"),
+        ("c/f/..?1.csv", "/c/f/..%3F1.csv"),
+        ("c\\f\\?1.csv", "/c/f/%3F1.csv"),
+        // Uri decodes a segment before it resolves it
+        ("c/f/%2e%2e?1.csv", "/c/f/..%3F1.csv"),
+        ("c/f/.%2E?1.csv", "/c/f/..%3F1.csv"),
+        ("c/f/%2e?1.csv", "/c/f/.%3F1.csv"),
+    ];
+
+    public static TheoryData<string, string, string> NamesStartingWithAHashOrQuery()
+    {
+        var data = new TheoryData<string, string, string>();
+        foreach (var connection in _connections)
+        {
+            foreach (var (relativeUrl, requestPath) in _namesStartingWithAHashOrQuery)
+            {
+                data.Add(connection, relativeUrl, requestPath);
+            }
+        }
+
+        return data;
     }
 
     // Unescaped, the url would be that of the folder or the container, and a base url's query would replace "?1.csv"
@@ -69,6 +82,9 @@ public class AzureBlobProviderHashAndQueryTests
     [InlineData("remove", "/c/f/?")]
     [InlineData("move", "/c/f/#1.csv")]
     [InlineData("info", "/c/f/?1.csv")]
+    // An encoded "/" is a delimiter once the path is decoded
+    [InlineData("remove", "/c/f%2F#1.csv")]
+    [InlineData("move", "/c/f%2f?1.csv")]
     public async Task AbsoluteUrlWithAHashOrQueryRightAfterADelimiter_ThrowsBeforeAnyRequest(string operation, string path)
     {
         using var storage = StubBlobService.Storing(["f/a.csv"]);

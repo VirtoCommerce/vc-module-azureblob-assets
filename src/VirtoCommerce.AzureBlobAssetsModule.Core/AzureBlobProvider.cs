@@ -85,8 +85,28 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             IFileExtensionService fileExtensionService,
             IEventPublisher eventPublisher,
             ILogger<AzureBlobProvider> logger)
+            : this(AzureBlobConnectionString.CreateServiceClient(options.Value.ConnectionString), options, fileExtensionService, eventPublisher, logger)
         {
-            _blobServiceClient = AzureBlobConnectionString.CreateServiceClient(options.Value.ConnectionString, out _signsWithUserDelegationKey);
+        }
+
+        /// <summary>
+        /// A provider over a client that the caller keeps, such as one <see cref="AzureBlobConnectionString.CreateServiceClient(string)"/>
+        /// created for the connection string of <paramref name="options"/>. Providers created per operation then share
+        /// the client's credential and its access token: with a service principal, a client created with each provider
+        /// requests a new token from Microsoft Entra ID on its first call. The client must be the one that connection
+        /// string describes, since a url is signed with a user delegation key when it names a service principal.
+        /// </summary>
+        protected AzureBlobProvider(
+            BlobServiceClient blobServiceClient,
+            IOptions<AzureBlobOptions> options,
+            IFileExtensionService fileExtensionService,
+            IEventPublisher eventPublisher,
+            ILogger<AzureBlobProvider> logger)
+        {
+            ArgumentNullException.ThrowIfNull(blobServiceClient);
+
+            _blobServiceClient = blobServiceClient;
+            _signsWithUserDelegationKey = AzureBlobConnectionString.IsServicePrincipal(options.Value.ConnectionString);
             _logger = logger ?? NullLogger<AzureBlobProvider>.Instance;
             _publicBaseUri = NormalizePublicUrl(options.Value.PublicUrl, _blobServiceClient.Uri.Scheme);
             _publicRelativeBaseUri = _publicBaseUri is null
@@ -291,18 +311,18 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
                 }
                 else if (isFolder)
                 {
-                    var blobItems = container.GetBlobsAsync(BlobTraits.None, BlobStates.None, path, CancellationToken.None);
-                    await foreach (var blobItem in blobItems)
+                    var names = container.GetBlobsAsync(BlobTraits.None, BlobStates.None, path, CancellationToken.None).Select(x => x.Name);
+                    await foreach (var name in names)
                     {
                         // A request uri is normalized: a listed "f/../../other/x" would be deleted as "/other/x"
-                        ThrowIfDotSegment(blobItem.Name);
+                        ThrowIfDotSegment(name);
 
-                        if (IsFolderMarkerAddressedAsAnotherBlob(blobItem.Name))
+                        if (IsFolderMarkerAddressedAsAnotherBlob(name))
                         {
                             continue;
                         }
 
-                        blobsToDelete.Add(container.GetBlobClient(blobItem.Name));
+                        blobsToDelete.Add(container.GetBlobClient(name));
                     }
                 }
                 else
@@ -391,7 +411,7 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
                 if (await container.ExistsAsync())
                 {
                     var internalBaseUri = container.Uri; // absoluteUri is escaped already
-                    var publicBaseUri = GetAbsoluteUri(GetPublicBaseUri(), container.Name + Delimiter);
+                    var publicBaseUri = GetPublicContainerUri(container.Name);
                     // Without the query, as at initialization. The public base carries the service's when no public url is set,
                     // and so does a folder url listed on it, which the Assets blade sends back here.
                     _logger.LogDebug(
@@ -570,25 +590,25 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         private async Task MoveListedBlobsAsync(BlobContainerClient container, string oldPath, string newPath, bool isFolderRename, bool isCopy)
         {
             var moves = new List<(string SourceName, string TargetName)>();
-            var blobItems = container.GetBlobsAsync(BlobTraits.None, BlobStates.None, oldPath, CancellationToken.None);
+            var names = container.GetBlobsAsync(BlobTraits.None, BlobStates.None, oldPath, CancellationToken.None).Select(x => x.Name);
 
-            await foreach (var blobItem in blobItems)
+            await foreach (var name in names)
             {
                 // A file's name lists "report.csv.bak" beside "report.csv", which is left out. The blobs under
                 // "report.csv/" are moved with it, since a folder url without its "/" names its folder that way:
                 // vc-module-content copies a theme by such a url.
-                if (!isFolderRename && blobItem.Name != oldPath && !blobItem.Name.StartsWith(oldPath + Delimiter, StringComparison.Ordinal))
+                if (!isFolderRename && name != oldPath && !name.StartsWith(oldPath + Delimiter, StringComparison.Ordinal))
                 {
                     continue;
                 }
 
-                if (IsFolderMarkerAddressedAsAnotherBlob(blobItem.Name))
+                if (IsFolderMarkerAddressedAsAnotherBlob(name))
                 {
                     continue;
                 }
 
                 // A listed name starts with the prefix it was listed by
-                moves.Add((blobItem.Name, newPath + blobItem.Name[oldPath.Length..]));
+                moves.Add((name, newPath + name[oldPath.Length..]));
             }
 
             // Every blob is checked before the first copy, so a refused one does not leave the move half done
@@ -674,7 +694,7 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         /// failed or aborted copy left behind holds no copy of its source, so a move that is repeated copies over it
         /// rather than skipping the blob and succeeding.
         /// </summary>
-        private static async Task<bool> HoldsABlobAsync(BlobBaseClient target)
+        private static async Task<bool> HoldsABlobAsync(BlockBlobClient target)
         {
             try
             {
@@ -737,8 +757,10 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         /// and every later "#" and "?" escaped. Read as the start of a query or fragment, it would end the path where the
         /// name was to begin: <c>c/f/?1.csv</c> and <c>c/f/#1.csv</c> would give the url of the folder <c>f/</c>, the query
         /// of a base url would replace <c>?1.csv</c>, and <see cref="Uri"/> would resolve <c>c/f/..?1.csv</c> to the url
-        /// of the container. Escaped, the url names the blob every other operation reads in the relative url. After any
-        /// other name the character still starts a query or fragment, so <c>a.csv?v=1</c> keeps its query.
+        /// of the container, and so <c>c/f/%2e%2e?1.csv</c>, since it decodes a segment before it resolves it. Escaped,
+        /// the url names the blob every other operation reads in the relative url, but for whitespace at its end, which
+        /// <see cref="Uri"/> trims from any url. After any other name the character still starts a query or fragment, so
+        /// <c>a.csv?v=1</c> keeps its query.
         /// </summary>
         private static string EscapeQueryStartingASegment(string url)
         {
@@ -751,7 +773,7 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             }
 
             var segmentStart = url.LastIndexOfAny(_relativeUrlSeparators, queryStart) + 1;
-            if (url[segmentStart..queryStart] is not ("" or "." or ".."))
+            if (Uri.UnescapeDataString(url[segmentStart..queryStart]) is not ("" or "." or ".."))
             {
                 return url;
             }
@@ -901,12 +923,16 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         {
             var blobInfo = AbstractTypeFactory<BlobInfo>.TryCreateInstance();
 
-            var relativeUrl = GetRelativeUrl(blob.Uri);
-            var publicUri = GetAbsoluteUri(GetPublicBaseUri(), relativeUrl);
+            // As the listing builds them. The SDK's Uri escapes more than a url needs, "a(1).csv" as "a%281%29.csv", so
+            // code that compares this url with a listed one, as a search index does, would take them for two blobs.
+            var container = _blobServiceClient.GetBlobContainerClient(blob.BlobContainerName);
+            var urlPath = EscapeBlobName(blob.Name);
+            var publicAbsoluteUri = GetListedUri(GetPublicContainerUri(container.Name), urlPath);
+            var internalAbsoluteUri = GetListedUri(container.Uri, urlPath);
             var fileName = GetBlobFileName(blob.Name);
 
-            blobInfo.Url = publicUri.AbsoluteUri;
-            blobInfo.RelativeUrl = relativeUrl;
+            blobInfo.Url = publicAbsoluteUri.AbsoluteUri;
+            blobInfo.RelativeUrl = GetRelativeUrl(internalAbsoluteUri);
             blobInfo.Name = fileName;
             blobInfo.ContentType = props.ContentType.EmptyToNull() ?? MimeTypeResolver.ResolveContentType(fileName);
             blobInfo.Size = props.ContentLength;
@@ -1035,7 +1061,8 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         /// </summary>
         private void ThrowIfPathEndsBeforeTheName(Uri absoluteUri, string url)
         {
-            if (!absoluteUri.AbsolutePath.EndsWith(Delimiter[0]))
+            // Decoded, as the path is split: "…/c/f%2F#1.csv" is read as "f", which a move takes with the blobs under "f/"
+            if (!Uri.UnescapeDataString(absoluteUri.AbsolutePath).EndsWith(Delimiter[0]))
             {
                 return;
             }
@@ -1188,6 +1215,12 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             }
 
             return HasDotSegment(item.Blob.Name) || item.Blob.Name.StartsWith(Delimiter[0]);
+        }
+
+        // With the query of the public base, as the listing gives it
+        private Uri GetPublicContainerUri(string containerName)
+        {
+            return GetAbsoluteUri(GetPublicBaseUri(), containerName + Delimiter);
         }
 
         /// <summary>
@@ -1381,12 +1414,6 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             return result;
         }
 
-        // By scheme, host, port and path, as FindRelativeUrlBaseUri matches a url to its base
-        private static bool IsOnBase(string baseUri, Uri uri)
-        {
-            return new Uri(baseUri.EndsWith(Delimiter) ? baseUri : baseUri + Delimiter).IsBaseOf(uri);
-        }
-
         private static Uri GetAbsoluteUri(string baseUri, string inputUrl)
         {
             // base uri should be ended with delimiter. see tests
@@ -1418,6 +1445,12 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             }
 
             return new Uri(inputUrl);
+        }
+
+        // By scheme, host, port and path, as FindRelativeUrlBaseUri matches a url to its base
+        private static bool IsOnBase(string baseUri, Uri uri)
+        {
+            return new Uri(baseUri.EndsWith(Delimiter) ? baseUri : baseUri + Delimiter).IsBaseOf(uri);
         }
     }
 }

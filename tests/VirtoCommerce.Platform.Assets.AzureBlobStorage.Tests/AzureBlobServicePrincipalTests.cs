@@ -3,9 +3,12 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure;
+using Azure.Core;
+using Azure.Core.Pipeline;
 using Azure.Identity;
 using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Models;
@@ -605,6 +608,44 @@ public class AzureBlobServicePrincipalTests
         return Task.WhenAll(signing).GetAwaiter().GetResult();
     }
 
+    // vc-module-content creates a provider per operation. Over one client, the providers share its credential and the
+    // token it got: a client created with each provider requested a new token from Microsoft Entra ID on its first call.
+    [Fact]
+    public async Task ProvidersOverOneClient_RequestTheTokenOnce()
+    {
+        var credential = new CountingCredential();
+        var storage = new BlobNotFoundHandler();
+        var client = new BlobServiceClient(new Uri("https://myaccount.blob.core.windows.net"), credential, new BlobClientOptions
+        {
+            Transport = new HttpClientTransport(new HttpClient(storage)),
+            Retry = { MaxRetries = 0 },
+        });
+
+        for (var i = 0; i < 3; i++)
+        {
+            Assert.Null(await new SharedClientProvider(client, ServicePrincipalConnectionString).GetBlobInfoAsync("c/f/a.csv"));
+        }
+
+        Assert.Equal(3, storage.Requests);
+        Assert.Equal(1, credential.Requests);
+    }
+
+    [Theory]
+    [InlineData(ServicePrincipalConnectionString, true)]
+    [InlineData(SasConnectionString, false)]
+    public void ProviderOverAClient_SignsWithAUserDelegationKeyWhenTheConnectionStringNamesAServicePrincipal(string connectionString, bool canSign)
+    {
+        var client = new BlobServiceClient(new Uri("https://myaccount.blob.core.windows.net"), new CountingCredential());
+
+        Assert.Equal(canSign, new SharedClientProvider(client, connectionString).CanGenerateSasUrl);
+    }
+
+    [Fact]
+    public void ProviderOverNoClient_Throws()
+    {
+        Assert.Throws<ArgumentNullException>(() => new SharedClientProvider(null, ServicePrincipalConnectionString));
+    }
+
     private static AzureBlobProvider CreateProvider(string connectionString)
     {
         return new AzureBlobProvider(CreateOptions(connectionString), Mock.Of<IFileExtensionService>(), null);
@@ -633,6 +674,46 @@ public class AzureBlobServicePrincipalTests
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception exception, Func<TState, Exception, string> formatter)
         {
             Messages.Add(formatter(state, exception));
+        }
+    }
+
+    private sealed class SharedClientProvider(BlobServiceClient client, string connectionString)
+        : AzureBlobProvider(client, CreateOptions(connectionString), Mock.Of<IFileExtensionService>(), null, null);
+
+    private sealed class CountingCredential : TokenCredential
+    {
+        private int _requests;
+
+        public int Requests => _requests;
+
+        public override AccessToken GetToken(TokenRequestContext requestContext, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _requests);
+
+            return new AccessToken("token", DateTimeOffset.UtcNow.AddHours(1));
+        }
+
+        public override ValueTask<AccessToken> GetTokenAsync(TokenRequestContext requestContext, CancellationToken cancellationToken)
+        {
+            return ValueTask.FromResult(GetToken(requestContext, cancellationToken));
+        }
+    }
+
+    // Over https, as a bearer token is sent on https only
+    private sealed class BlobNotFoundHandler : HttpMessageHandler
+    {
+        private int _requests;
+
+        public int Requests => _requests;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _requests);
+
+            var response = new HttpResponseMessage(HttpStatusCode.NotFound) { RequestMessage = request };
+            response.Headers.Add("x-ms-error-code", "BlobNotFound");
+
+            return Task.FromResult(response);
         }
     }
 
