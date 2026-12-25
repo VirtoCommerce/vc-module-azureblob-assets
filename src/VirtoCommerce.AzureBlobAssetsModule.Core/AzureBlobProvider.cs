@@ -39,6 +39,9 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         private const string FolderMarkerName = ".keep";
         private static readonly char[] _relativeUrlSeparators = [Delimiter[0], '\\'];
         private static readonly char[] _absoluteUrlSeparators = [Delimiter[0]];
+        private static readonly char[] _queryOrFragmentStarts = ['#', '?'];
+        // What Uri trims from the end of a url before it reads it
+        private static readonly char[] _whitespaceTrimmedFromAUrl = [' ', '\t', '\r', '\n'];
 
         /// <summary>
         /// The longest a url signed by a service principal can be asked for, and how long a requested user delegation
@@ -237,7 +240,7 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
 
             if (!await _fileExtensionService.IsExtensionAllowedAsync(filePath))
             {
-                throw new PlatformException($"File extension {Path.GetExtension(filePath)} is not allowed. Please contact administrator.");
+                throw new PlatformException($"File extension {Path.GetExtension(WithoutQuery(filePath))} is not allowed. Please contact administrator.");
             }
 
             var container = await CreateContainerIfNotExists(blobUrl);
@@ -460,7 +463,8 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             if (!string.IsNullOrEmpty(folder.ParentUrl))
             {
                 // Before Uri resolves them, dot segments are refused: "https://…/c/x/%2e%2e/%2e%2e/other" would create
-                // the folder in container "other". So are a parent "c//" and a folder in it, as everywhere else.
+                // the folder in container "other". So are a parent "c//" and a folder in it, as wherever a url is read
+                // as a folder.
                 GetBlobPathFromUrl(folder.ParentUrl, isFolder: true);
 
                 var parentUrl = folder.ParentUrl;
@@ -539,6 +543,13 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
                 throw new ArgumentException($"The url '{WithoutQuery(oldUrl)}' names a container, which cannot be moved or copied.", nameof(oldUrl));
             }
 
+            // The SDK drops a leading "/" from a name, so the blobs that "c//x" lists would be copied and deleted as "x…",
+            // and with none listed the call would succeed having moved nothing. A folder url so named is refused already.
+            if (oldPath.StartsWith(Delimiter[0]))
+            {
+                throw new ArgumentException($"The url '{WithoutQuery(oldUrl)}' names a blob with a leading '/', which the storage addresses without it.", nameof(oldUrl));
+            }
+
             if (newPath is null && !isFolderRename)
             {
                 throw new ArgumentException($"The url '{WithoutQuery(newUrl)}' names a container, which a blob cannot be moved or copied to.", nameof(newUrl));
@@ -550,7 +561,8 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
                 throw new ArgumentException($"The url '{WithoutQuery(newUrl)}' is in another container than '{WithoutQuery(oldUrl)}': a blob is moved or copied within its container.", nameof(newUrl));
             }
 
-            ValidateDestinationNotNestedInSource(oldPath, newPath);
+            // As the SDK writes it: "c//g/a.csv/b" is written to "g/a.csv/b", under the source "g/a.csv"
+            ValidateDestinationNotNestedInSource(oldPath, newPath?.TrimStart(Delimiter[0]));
 
             return MoveListedBlobsAsync(GetBlobContainerClient(oldUrl), oldPath, newPath, isFolderRename, isCopy);
         }
@@ -582,16 +594,17 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             // Every blob is checked before the first copy, so a refused one does not leave the move half done
             foreach (var (sourceName, targetName) in moves)
             {
-                await ThrowIfCannotMove(sourceName, targetName);
+                await ThrowIfCannotMove(sourceName, targetName, toContainerRoot: newPath is null);
             }
 
             await Task.WhenAll(moves.Select(x => MoveBlob(container, x.SourceName, x.TargetName, isCopy)));
         }
 
-        private async Task ThrowIfCannotMove(string sourceName, string targetName)
+        private async Task ThrowIfCannotMove(string sourceName, string targetName, bool toContainerRoot)
         {
             ThrowIfDotSegment(sourceName);
             ThrowIfDotSegment(targetName);
+            ThrowIfTargetIsAnotherBlob(sourceName, targetName, toContainerRoot);
 
             // CreateFolderAsync writes the marker without asking, so a list of allowed extensions without ".keep" would
             // otherwise make every folder created in the Assets blade impossible to move or copy
@@ -602,7 +615,20 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
 
             if (!await _fileExtensionService.IsExtensionAllowedAsync(targetName))
             {
-                throw new PlatformException($"File extension {Path.GetExtension(targetName)} is not allowed. Please contact administrator.");
+                throw new PlatformException($"File extension {Path.GetExtension(WithoutQuery(targetName))} is not allowed. Please contact administrator.");
+            }
+        }
+
+        /// <summary>
+        /// Refuses a target that the storage would write as another blob: the SDK drops a leading "/" from a name, so
+        /// <c>f//a.csv</c> moved from <c>c/f/</c> to the container's root would land on <c>a.csv</c> with <c>f/a.csv</c>.
+        /// A target named with a "/" by its destination, such as <c>c//g/a.csv</c>, is written as <c>g/a.csv</c>, as before.
+        /// </summary>
+        private static void ThrowIfTargetIsAnotherBlob(string sourceName, string targetName, bool toContainerRoot)
+        {
+            if (toContainerRoot && targetName.StartsWith(Delimiter[0]))
+            {
+                throw new ArgumentException($"The blob '{WithoutQuery(sourceName)}' cannot be moved or copied to the container's root as '{WithoutQuery(targetName)}': the storage writes a name without its leading '/', where another blob may be.");
             }
         }
 
@@ -617,29 +643,52 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         private static async Task MoveBlob(BlobContainerClient container, string sourceName, string targetName, bool isCopy)
         {
             var target = container.GetBlockBlobClient(targetName);
+            var sourceBlob = container.GetBlockBlobClient(sourceName);
 
-            if (!await target.ExistsAsync())
+            // A target that holds a blob is left as it is, and so is its source. The SDK drops a leading "/" from a name,
+            // so a target such as "/g/a.csv" may be its own source, which the copy would keep and the move then delete.
+            if (target.Name == sourceBlob.Name || await HoldsABlobAsync(target) || !await sourceBlob.ExistsAsync())
             {
-                var sourceBlob = container.GetBlockBlobClient(sourceName);
+                return;
+            }
 
-                if (await sourceBlob.ExistsAsync())
-                {
-                    var copy = await target.StartCopyFromUriAsync(sourceBlob.Uri);
-                    await copy.WaitForCompletionAsync();
+            var copy = await target.StartCopyFromUriAsync(sourceBlob.Uri);
+            await copy.WaitForCompletionAsync();
 
-                    // The operation completes on a failed or aborted copy too, without throwing, and the source would be
-                    // deleted with nothing in its place
-                    var copied = (await target.GetPropertiesAsync()).Value;
-                    if (copied.CopyId != copy.Id || copied.CopyStatus != CopyStatus.Success)
-                    {
-                        throw new PlatformException($"The blob '{sourceName}' was not copied to '{targetName}': the copy ended as {copied.CopyStatus}.");
-                    }
+            // The operation completes on a failed or aborted copy too, without throwing, and the source would be
+            // deleted with nothing in its place
+            var copied = (await target.GetPropertiesAsync()).Value;
+            if (copied.CopyId != copy.Id || copied.CopyStatus != CopyStatus.Success)
+            {
+                throw new PlatformException($"The blob '{WithoutQuery(sourceName)}' was not copied to '{WithoutQuery(targetName)}': the copy ended as {copied.CopyStatus}.");
+            }
 
-                    if (!isCopy)
-                    {
-                        await sourceBlob.DeleteIfExistsAsync();
-                    }
-                }
+            if (!isCopy)
+            {
+                await sourceBlob.DeleteIfExistsAsync();
+            }
+        }
+
+        /// <summary>
+        /// Whether a blob is at the target, read as <see cref="BlobBaseClient.ExistsAsync"/> reads it. A target that a
+        /// failed or aborted copy left behind holds no copy of its source, so a move that is repeated copies over it
+        /// rather than skipping the blob and succeeding.
+        /// </summary>
+        private static async Task<bool> HoldsABlobAsync(BlobBaseClient target)
+        {
+            try
+            {
+                var properties = (await target.GetPropertiesAsync()).Value;
+
+                return properties.CopyStatus is not (CopyStatus.Failed or CopyStatus.Aborted);
+            }
+            catch (RequestFailedException ex) when (ex.ErrorCode == BlobErrorCode.BlobNotFound || ex.ErrorCode == BlobErrorCode.ContainerNotFound)
+            {
+                return false;
+            }
+            catch (RequestFailedException ex) when (ex.ErrorCode == BlobErrorCode.BlobUsesCustomerSpecifiedEncryption)
+            {
+                return true;
             }
         }
 
@@ -650,7 +699,7 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             // what the move leaves would depend on which copy runs first.
             if (IsDestinationNestedInSource(sourcePrefix, destinationPrefix))
             {
-                throw new PlatformException($"Invalid destination '{destinationPrefix}': cannot be nested within the source '{sourcePrefix}'.");
+                throw new PlatformException($"Invalid destination '{WithoutQuery(destinationPrefix)}': cannot be nested within the source '{WithoutQuery(sourcePrefix)}'.");
             }
         }
 
@@ -680,7 +729,34 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         {
             ArgumentNullException.ThrowIfNull(inputUrl);
 
-            return GetAbsoluteUri(GetPublicBaseUri(), inputUrl).AbsoluteUri;
+            return GetAbsoluteUri(GetPublicBaseUri(), EscapeQueryStartingASegment(inputUrl)).AbsoluteUri;
+        }
+
+        /// <summary>
+        /// A relative url whose first "#" or "?" begins a segment, or follows a "." or ".." segment, with that character
+        /// and every later "#" and "?" escaped. Read as the start of a query or fragment, it would end the path where the
+        /// name was to begin: <c>c/f/?1.csv</c> and <c>c/f/#1.csv</c> would give the url of the folder <c>f/</c>, the query
+        /// of a base url would replace <c>?1.csv</c>, and <see cref="Uri"/> would resolve <c>c/f/..?1.csv</c> to the url
+        /// of the container. Escaped, the url names the blob every other operation reads in the relative url. After any
+        /// other name the character still starts a query or fragment, so <c>a.csv?v=1</c> keeps its query.
+        /// </summary>
+        private static string EscapeQueryStartingASegment(string url)
+        {
+            var queryStart = url.IndexOfAny(_queryOrFragmentStarts);
+
+            // GetAbsoluteUri returns an absolute url as it is
+            if (queryStart < 0 || Uri.TryCreate(url.TrimStart(Delimiter[0]), UriKind.Absolute, out _))
+            {
+                return url;
+            }
+
+            var segmentStart = url.LastIndexOfAny(_relativeUrlSeparators, queryStart) + 1;
+            if (url[segmentStart..queryStart] is not ("" or "." or ".."))
+            {
+                return url;
+            }
+
+            return url[..queryStart] + url[queryStart..].Replace("#", "%23").Replace("?", "%3F");
         }
 
         #endregion IBlobUrlResolver Members
@@ -701,7 +777,8 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
                     $"A url signed by a service principal is valid for {MaxUserDelegationSasLifetime.TotalDays} days at most.");
             }
 
-            // With no blob name, the signature would cover the container's resource name rather than a blob's
+            // A container url, or the url of the folder without a name, names no blob to sign; the SDK would throw an
+            // ArgumentNullException for the blob name, which does not say which url
             var blobName = GetFilePathFromUrl(blobUrl)
                 ?? throw new ArgumentException($"The url '{WithoutQuery(blobUrl)}' names no blob to sign a url for.", nameof(blobUrl));
             var containerName = GetContainerNameFromUrl(blobUrl);
@@ -936,6 +1013,8 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
 
             if (TryGetAbsoluteUri(url, out var absoluteUri))
             {
+                ThrowIfPathEndsBeforeTheName(absoluteUri, url);
+
                 // Uri has turned a "\" written out into "/", so one here was encoded as "%5C". Azure Storage takes it
                 // as part of the blob name, and so does a relative url, which is split before it is decoded. A container
                 // name holding one is refused.
@@ -943,6 +1022,34 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
             }
 
             return SplitOutline(url, _relativeUrlSeparators);
+        }
+
+        /// <summary>
+        /// Refuses an absolute url whose path ends with a "/" right before a fragment, or before a query that is neither
+        /// a signature nor the public url's own. The path ends at the "#" or "?", so
+        /// <c>…/c/f/#1.csv</c> would be read as the folder <c>f/</c>, which a removal or a move would take whole, and
+        /// <c>…/c/#1.csv</c> as the container. <see cref="GetAbsoluteUrl"/> gave such a url for a name that starts with
+        /// a "#" or "?", and so did the upload response of vc-module-assets, so urls saved earlier may have this form.
+        /// A folder url listed on a SAS connection, or on a public url with a token, carries that query and is read as
+        /// before.
+        /// </summary>
+        private void ThrowIfPathEndsBeforeTheName(Uri absoluteUri, string url)
+        {
+            if (!absoluteUri.AbsolutePath.EndsWith(Delimiter[0]))
+            {
+                return;
+            }
+
+            if (absoluteUri.Fragment.Length > 0 || (absoluteUri.Query.Length > 0 && !IsQueryOfAListedUrl(absoluteUri.Query)))
+            {
+                throw new ArgumentException($"The url '{WithoutQuery(url)}' has a '#' or '?' right after a '/', where its path ends: a blob name that starts with one is written as %23 or %3F.", nameof(url));
+            }
+        }
+
+        // The token of a SAS connection, which the SDK appends to the service's url, is a signature as well
+        private bool IsQueryOfAListedUrl(string query)
+        {
+            return query == _publicBaseUri?.Query || query[1..].Split('&').Any(x => x.StartsWith("sig=", StringComparison.Ordinal));
         }
 
         private static string[] GetOutlineFromRelativeUrl(string url)
@@ -1070,7 +1177,8 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         /// A name with a "." or ".." segment has no url to be listed under: Uri resolves the segment, so <c>f/../x.csv</c>
         /// would be listed as <c>x.csv</c>, and every operation refuses its url as written. Nor has a blob named with a
         /// leading "/", which a keyword "/" lists at the root: the SDK drops the "/", so <c>/a.csv</c> would be read,
-        /// removed or moved as <c>a.csv</c>. A folder named so stays listed, since every operation refuses its url.
+        /// removed or moved as <c>a.csv</c>. A folder named so stays listed, since every operation that reads its url as
+        /// a folder refuses it.
         /// </summary>
         private static bool HasNoUrlToBeListedUnder(BlobHierarchyItem item)
         {
@@ -1122,12 +1230,21 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
 
         private static void ThrowIfUrlHasDotSegment(string url)
         {
-            // Uri resolves "." and ".." segments of an absolute url, encoded ones included, so they show only in the path as written
-            var path = TryGetAbsoluteUri(url, out _)
-                ? new Uri(url, new UriCreationOptions { DangerousDisablePathAndQueryCanonicalization = true }).AbsolutePath
-                : url;
+            if (!TryGetAbsoluteUri(url, out _))
+            {
+                ThrowIfDotSegment(url);
 
-            ThrowIfDotSegment(path);
+                return;
+            }
+
+            // Uri resolves "." and ".." segments of an absolute url, encoded ones included, so they show only in the path
+            // as written. Written so, the path runs on to the end of a fragment and keeps the whitespace Uri trims from
+            // the end of a url, which are cut: "…/c/f/..#x" and "…/c/f/.. " would pass as the segments "..#x" and ".. ".
+            var writtenPath = new Uri(url, new UriCreationOptions { DangerousDisablePathAndQueryCanonicalization = true }).AbsolutePath;
+            var fragmentStart = writtenPath.IndexOf('#');
+            var path = fragmentStart < 0 ? writtenPath : writtenPath[..fragmentStart];
+
+            ThrowIfDotSegment(path.TrimEnd(_whitespaceTrimmedFromAUrl));
         }
 
         /// <summary>
@@ -1200,7 +1317,9 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
 
         private string GetRelativeUrl(Uri absoluteUri)
         {
-            if (!string.IsNullOrEmpty(absoluteUri.Query))
+            // A fragment as well: kept, it would become part of the relative url's last name, so the folder a parent
+            // "…/c/f#x" names, "f/", would be created as "f#x/"
+            if (!string.IsNullOrEmpty(absoluteUri.Query) || !string.IsNullOrEmpty(absoluteUri.Fragment))
             {
                 absoluteUri = new Uri(absoluteUri.GetLeftPart(UriPartial.Path));
             }

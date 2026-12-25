@@ -98,14 +98,15 @@ internal sealed class StubBlobService : IDisposable
 
     /// <summary>
     /// Lists the given blobs that start with the listing's prefix, and finds the container. A blob is found while it
-    /// exists: one of the given names, written by a copy, not yet deleted. A copy ends at once, with the given status.
-    /// Container <c>c</c> only, host-style.
+    /// exists: one of the given names, written by a copy, not yet deleted. A copy ends at once, with the given status,
+    /// which the blob it wrote then reports. A given blob reports no copy, or a failed one when it is named in
+    /// <paramref name="failedCopies"/>, as a copy that failed leaves its target behind. Container <c>c</c> only,
+    /// host-style.
     /// </summary>
-    public static StubBlobService Storing(string[] blobNames, string copyStatus = "success")
+    public static StubBlobService Storing(string[] blobNames, string copyStatus = "success", string[] failedCopies = null)
     {
-        var existing = new ConcurrentDictionary<string, bool>(blobNames.Select(x => KeyValuePair.Create("/c/" + x, true)));
-        // The SDK polls the target's properties until a copy of the id it started is no longer pending
-        var copyDone = new Dictionary<string, string> { ["x-ms-copy-id"] = "1", ["x-ms-copy-status"] = copyStatus };
+        // The status of the copy that wrote each blob found, null for a blob no copy wrote
+        var existing = new ConcurrentDictionary<string, string>(blobNames.Select(x => KeyValuePair.Create("/c/" + x, failedCopies?.Contains(x) == true ? "failed" : null)));
 
         return new StubBlobService(x =>
         {
@@ -129,11 +130,11 @@ internal sealed class StubBlobService : IDisposable
 
             switch (parts[0])
             {
-                case "HEAD" when existing.ContainsKey(path):
-                    return new StubResponse(HttpStatusCode.OK, Headers: copyDone);
+                case "HEAD" when existing.TryGetValue(path, out var status):
+                    return new StubResponse(HttpStatusCode.OK, Headers: CopyHeaders(status));
                 case "PUT":
-                    existing[path] = true;
-                    return new StubResponse(HttpStatusCode.Accepted, Headers: copyDone);
+                    existing[path] = copyStatus;
+                    return new StubResponse(HttpStatusCode.Accepted, Headers: CopyHeaders(copyStatus));
                 case "DELETE" when existing.TryRemove(path, out _):
                     return new StubResponse(HttpStatusCode.Accepted);
                 default:
@@ -157,6 +158,12 @@ internal sealed class StubBlobService : IDisposable
     public string HostStyleConnectionString => ConnectionString.Replace(BlobEndpoint, HostStyleBlobEndpoint);
 
     /// <summary>
+    /// A shared access signature connection, host-style: the SDK appends the token to every request and to the urls the
+    /// provider builds on the service's url.
+    /// </summary>
+    public string HostStyleSasConnectionString => $"BlobEndpoint={HostStyleBlobEndpoint};SharedAccessSignature=sv=2022-11-02&ss=b&srt=co&sp=rwdl&se=2099-01-01T00:00:00Z&sig=c2ln";
+
+    /// <summary>
     /// The request lines received, such as <c>HEAD /devstoreaccount1/c/a.csv HTTP/1.1</c>.
     /// </summary>
     public ConcurrentQueue<string> RequestLines { get; } = new();
@@ -168,7 +175,7 @@ internal sealed class StubBlobService : IDisposable
     public ConcurrentQueue<string> Copies { get; } = new();
 
     /// <param name="isExtensionAllowed">Asked with each path the provider checks; every extension is allowed when null.</param>
-    public AzureBlobProvider CreateProvider(bool hostStyle = false, string publicUrl = null, Func<string, bool> isExtensionAllowed = null)
+    public AzureBlobProvider CreateProvider(bool hostStyle = false, string publicUrl = null, Func<string, bool> isExtensionAllowed = null, string connectionString = null)
     {
         var fileExtensionService = new Mock<IFileExtensionService>();
         fileExtensionService
@@ -176,7 +183,7 @@ internal sealed class StubBlobService : IDisposable
             .ReturnsAsync((string x) => isExtensionAllowed?.Invoke(x) ?? true);
         var options = new AzureBlobOptions
         {
-            ConnectionString = hostStyle ? HostStyleConnectionString : ConnectionString,
+            ConnectionString = connectionString ?? (hostStyle ? HostStyleConnectionString : ConnectionString),
             PublicUrl = publicUrl,
         };
 
@@ -191,6 +198,12 @@ internal sealed class StubBlobService : IDisposable
             x.Stop();
         }
         _stopping.Dispose();
+    }
+
+    // The SDK polls the target's properties until a copy of the id it started is no longer pending
+    private static Dictionary<string, string> CopyHeaders(string copyStatus)
+    {
+        return copyStatus is null ? null : new Dictionary<string, string> { ["x-ms-copy-id"] = "1", ["x-ms-copy-status"] = copyStatus };
     }
 
     private static string ListBlobsXml(string[] blobNames, string[] folderPrefixes)

@@ -222,6 +222,101 @@ public class AzureBlobProviderMoveAndRemoveTests
         Assert.DoesNotContain(storage.RequestLines, x => x.StartsWith("DELETE ", StringComparison.Ordinal));
     }
 
+    // A copy that failed leaves its target behind; a move repeated then copies over it rather than skipping the blob
+    [Fact]
+    public async Task MoveAsyncPublic_TargetThatAFailedCopyLeft_IsCopiedOver()
+    {
+        using var storage = StubBlobService.Storing(["f/a.csv", "g/a.csv"], failedCopies: ["g/a.csv"]);
+
+        await storage.CreateProvider(hostStyle: true).MoveAsyncPublic("c/f/a.csv", "c/g/a.csv");
+
+        Assert.Equal("/c/g/a.csv <- /c/f/a.csv", Assert.Single(storage.Copies));
+        Assert.Contains("DELETE /c/f/a.csv HTTP/1.1", storage.RequestLines);
+    }
+
+    [Fact]
+    public async Task MoveAsyncPublic_RepeatedAfterACopyThatFailed_CopiesAgainAndThrows()
+    {
+        using var storage = StubBlobService.Storing(["f/a.csv"], "failed");
+        var provider = storage.CreateProvider(hostStyle: true);
+
+        await Assert.ThrowsAsync<PlatformException>(() => provider.MoveAsyncPublic("c/f/a.csv", "c/g/a.csv"));
+        await Assert.ThrowsAsync<PlatformException>(() => provider.MoveAsyncPublic("c/f/a.csv", "c/g/a.csv"));
+
+        Assert.Equal(2, storage.Copies.Count);
+    }
+
+    [Fact]
+    public async Task MoveAsyncPublic_TargetThatExists_IsSkippedWithItsSource()
+    {
+        using var storage = StubBlobService.Storing(["f/a.csv", "g/a.csv"]);
+
+        await storage.CreateProvider(hostStyle: true).MoveAsyncPublic("c/f/a.csv", "c/g/a.csv");
+
+        Assert.Empty(storage.Copies);
+        Assert.DoesNotContain(storage.RequestLines, x => x.StartsWith("DELETE ", StringComparison.Ordinal));
+    }
+
+    // The SDK drops the leading "/" of the target "/g/a.csv", which is then the source: copied onto itself, the blob
+    // would be deleted by the move
+    [Fact]
+    public async Task MoveAsyncPublic_ToItsOwnNameWithADoubledDelimiter_LeavesTheBlob()
+    {
+        using var storage = StubBlobService.Storing(["g/a.csv"], failedCopies: ["g/a.csv"]);
+
+        await storage.CreateProvider(hostStyle: true).MoveAsyncPublic("c/g/a.csv", "c//g/a.csv");
+
+        Assert.Empty(storage.Copies);
+        Assert.DoesNotContain(storage.RequestLines, x => x.StartsWith("DELETE ", StringComparison.Ordinal));
+    }
+
+    // The SDK drops a leading "/": the listed "/x/a.csv" would be copied and deleted as "x/a.csv", and "c//a.csv", which
+    // lists nothing, would succeed having moved nothing
+    [Theory]
+    [InlineData("c//x")]
+    [InlineData("c//a.csv")]
+    public async Task MoveAsyncPublic_FileUrlNamingABlobWithALeadingDelimiter_ThrowsBeforeAnyRequest(string url)
+    {
+        using var storage = StubBlobService.Storing(["/x/a.csv", "x/a.csv", "a.csv"]);
+
+        await Assert.ThrowsAsync<ArgumentException>(() => storage.CreateProvider(hostStyle: true).MoveAsyncPublic(url, "c/y"));
+
+        Assert.Empty(storage.RequestLines);
+    }
+
+    // The SDK writes "c//g/a.csv/b" to "g/a.csv/b", under the source
+    [Fact]
+    public async Task MoveAsyncPublic_DestinationUnderTheSourceOnceItsLeadingDelimiterIsDropped_ThrowsBeforeAnyRequest()
+    {
+        using var storage = StubBlobService.Storing(["g/a.csv"]);
+
+        await Assert.ThrowsAsync<PlatformException>(() => storage.CreateProvider(hostStyle: true).MoveAsyncPublic("c/g/a.csv", "c//g/a.csv/b"));
+
+        Assert.Empty(storage.RequestLines);
+    }
+
+    // Moved to the container's root, "f//a.csv" would land on "a.csv" with "f/a.csv"
+    [Fact]
+    public async Task MoveAsyncPublic_FolderWithAnEmptySegmentToTheContainersRoot_ThrowsBeforeAnyCopy()
+    {
+        using var storage = StubBlobService.Storing(["f/a.csv", "f//a.csv"]);
+
+        await Assert.ThrowsAsync<ArgumentException>(() => storage.CreateProvider(hostStyle: true).MoveAsyncPublic("c/f/", "c/"));
+
+        Assert.Empty(storage.Copies);
+    }
+
+    // A destination named with a doubled "/" is written without it, as on dev
+    [Fact]
+    public async Task CopyAsync_ToADestinationWithADoubledDelimiter_WritesTheNameWithoutIt()
+    {
+        using var storage = StubBlobService.Storing(["f/a.csv"]);
+
+        await storage.CreateProvider(hostStyle: true).CopyAsync("c/f/a.csv", "c//g/a.csv");
+
+        Assert.Equal("/c/g/a.csv <- /c/f/a.csv", Assert.Single(storage.Copies));
+    }
+
     // Every name listed in the folder without a name starts with a "/", which the SDK drops: "c//x/" would remove or
     // move "x/a.csv" for the listed "/x/a.csv", and "c//" would list the container's root again
     [Theory]

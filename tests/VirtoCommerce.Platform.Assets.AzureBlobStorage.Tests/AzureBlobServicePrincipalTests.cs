@@ -17,6 +17,7 @@ using Moq;
 using VirtoCommerce.AssetsModule.Core.Assets;
 using VirtoCommerce.AssetsModule.Core.Services;
 using VirtoCommerce.AzureBlobAssetsModule.Core;
+using VirtoCommerce.Platform.Core.Exceptions;
 using Xunit;
 
 namespace VirtoCommerce.AzureBlobAssetsModule.Tests;
@@ -167,6 +168,28 @@ public class AzureBlobServicePrincipalTests
         var exception = await Assert.ThrowsAsync<ArgumentException>(() => RefusedOperation(refused)(provider));
 
         Assert.False(exception.Message.Contains("sig=", StringComparison.Ordinal), refused);
+    }
+
+    // A relative url reads a "?" as part of the name, so a token a caller appended to it is in the name a message shows
+    [Theory]
+    [InlineData("a copy that fails")]
+    [InlineData("an extension to move to")]
+    [InlineData("an extension to write")]
+    [InlineData("a destination in the source")]
+    public async Task RefusedBlobNamedWithAToken_IsNamedWithoutTheToken(string refused)
+    {
+        const string token = "?sv=2022-11-02&sig=c2ln";
+        using var storage = StubBlobService.Storing(["f/a.csv"], refused == "a copy that fails" ? "failed" : "success");
+        var provider = storage.CreateProvider(hostStyle: true, isExtensionAllowed: _ => !refused.StartsWith("an extension", StringComparison.Ordinal));
+
+        var exception = await Assert.ThrowsAsync<PlatformException>(() => refused switch
+        {
+            "an extension to write" => provider.OpenWriteAsync($"c/f/b.csv{token}"),
+            "a destination in the source" => provider.MoveAsyncPublic("c/f/", $"c/f/x{token}/"),
+            _ => provider.CopyAsync("c/f/a.csv", $"c/g/a.csv{token}"),
+        });
+
+        Assert.False(exception.Message.Contains("sig=", StringComparison.Ordinal), exception.Message);
     }
 
     [Fact]

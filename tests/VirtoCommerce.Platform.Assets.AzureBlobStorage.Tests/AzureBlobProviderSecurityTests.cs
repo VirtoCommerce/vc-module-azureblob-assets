@@ -70,6 +70,9 @@ public class AzureBlobProviderSecurityTests
         // An absolute url that is not well-formed, where System.Uri turns "\" into "/"
         "https://account.blob.core.windows.net/c/x/..\\..\\other/s.csv",
         "https://account.blob.core.windows.net/c/x/../../other/my file.csv",
+        // Uri trims the whitespace at the end of a url, and then resolves the segment
+        "https://account.blob.core.windows.net/c/x/y/.. ",
+        "https://account.blob.core.windows.net/c/x/y/..\t",
         "c/./s.csv",
         "../other/s.csv",
         "./c/s.csv",

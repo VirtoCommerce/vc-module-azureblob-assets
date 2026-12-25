@@ -129,6 +129,17 @@ public class AzureBlobProviderCreateFolderTests
         }
     }
 
+    // A fragment is no part of the path: the parent "…/c/f#x" is checked as the folder "f/", which the folder goes in
+    [Fact]
+    public async Task CreateFolderAsync_ParentUrlWithAFragment_CreatesTheFolderInThatParent()
+    {
+        using var storage = new StubBlobService(HttpStatusCode.OK, errorCode: null);
+
+        await CreateFolderAsync(storage.CreateProvider(hostStyle: true), $"{storage.HostStyleBlobEndpoint}/c/f#x");
+
+        AssertKeepFileUploadedTo(storage, "/c/f/child/.keep");
+    }
+
     private static void AssertKeepFileUploadedTo(StubBlobService storage, string requestPath)
     {
         var upload = storage.RequestLines.SingleOrDefault(x => x.StartsWith("PUT "));
