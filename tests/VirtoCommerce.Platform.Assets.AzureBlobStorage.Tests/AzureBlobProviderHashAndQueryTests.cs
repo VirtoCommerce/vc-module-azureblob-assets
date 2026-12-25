@@ -123,6 +123,75 @@ public class AzureBlobProviderHashAndQueryTests
         Assert.Contains("DELETE /c/f/a.csv HTTP/1.1", storage.RequestLines);
     }
 
+    // A listed folder url carries the connection's token; one saved under a token the connection had before is signed too
+    [Theory]
+    [InlineData("c2ln", "c2ln")]
+    [InlineData("a/b%2Bc%3D", "a/b%2Bc%3D")]
+    [InlineData("c2ln", "b2xk")]
+    public async Task RemoveAsync_FolderUrlWithASasToken_RemovesWhatIsInThatFolder(string connectionSignature, string urlSignature)
+    {
+        using var storage = StubBlobService.Listing(["f/a.csv"]);
+        var provider = storage.CreateProvider(connectionString: storage.HostStyleSasConnectionStringSignedWith(connectionSignature));
+
+        await provider.RemoveAsync([$"{storage.HostStyleBlobEndpoint}/c/f/?{StubBlobService.SasTokenSignedWith(urlSignature)}"]);
+
+        Assert.Contains(storage.RequestLines, x => x.StartsWith("DELETE /c/f/a.csv?", StringComparison.Ordinal));
+    }
+
+    // The Admin Shell of vc-module-assets appends the file name to the folder url it was given, after the token. The path
+    // ends at "f/": a write went to the blob "f", and a removal would take the folder whole.
+    [Theory]
+    [InlineData("write")]
+    [InlineData("remove")]
+    [InlineData("move")]
+    [InlineData("info")]
+    public async Task UploadUrlOfTheAdminShell_OnASasConnection_IsRefusedBeforeAnyRequest(string operation)
+    {
+        using var storage = StubBlobService.Storing(["f/a.csv"]);
+        var provider = storage.CreateProvider(connectionString: storage.HostStyleSasConnectionString);
+        var url = $"{storage.HostStyleBlobEndpoint}/c/f/?{StubBlobService.SasTokenSignedWith("c2ln")}/a.csv";
+
+        var exception = await Record.ExceptionAsync(() => operation switch
+        {
+            "write" => provider.OpenWriteAsync(url),
+            "remove" => provider.RemoveAsync([url]),
+            "move" => provider.MoveAsyncPublic(url, "c/g/"),
+            _ => provider.GetBlobInfoAsync(url),
+        });
+
+        Assert.IsType<ArgumentException>(exception);
+        Assert.Empty(storage.RequestLines);
+    }
+
+    // With the base's query in place of its own, the url would name the folder "f/"
+    [Theory]
+    [InlineData("sas", "/c/f/?TOKEN/a.csv")]
+    [InlineData("sas", "/c/f/?1.csv")]
+    [InlineData("sas", "/c/f/#1.csv")]
+    [InlineData("public", "/static/c/f/?1.csv")]
+    public void GetAbsoluteUrl_AbsoluteUrlEveryOperationRefuses_IsReturnedAsItIs(string connection, string path)
+    {
+        using var storage = StubBlobService.Listing([]);
+        var (provider, endpoint) = connection == "sas"
+            ? (storage.CreateProvider(connectionString: storage.HostStyleSasConnectionString), storage.HostStyleBlobEndpoint)
+            : (storage.CreateProvider(hostStyle: true, publicUrl: PublicUrlWithAToken), "http://cdn.example.com");
+        var url = endpoint + path.Replace("TOKEN", StubBlobService.SasTokenSignedWith("c2ln"));
+
+        Assert.Equal(url, provider.GetAbsoluteUrl(url));
+    }
+
+    [Fact]
+    public async Task RemoveAsync_UrlGetAbsoluteUrlGivesForTheUploadUrlOfTheAdminShell_DeletesNothing()
+    {
+        using var storage = StubBlobService.Listing(["f/a.csv"]);
+        var provider = storage.CreateProvider(connectionString: storage.HostStyleSasConnectionString);
+        var url = provider.GetAbsoluteUrl($"{storage.HostStyleBlobEndpoint}/c/f/?{StubBlobService.SasTokenSignedWith("c2ln")}/a.csv");
+
+        await Assert.ThrowsAsync<ArgumentException>(() => provider.RemoveAsync([url]));
+
+        Assert.Empty(storage.RequestLines);
+    }
+
     [Fact]
     public async Task RemoveAsync_FileUrlWithAFragment_DeletesThatBlob()
     {

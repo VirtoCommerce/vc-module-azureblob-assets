@@ -173,7 +173,11 @@ internal sealed class StubBlobService : IDisposable
     /// A shared access signature connection, host-style: the SDK appends the token to every request and to the urls the
     /// provider builds on the service's url.
     /// </summary>
-    public string HostStyleSasConnectionString => $"BlobEndpoint={HostStyleBlobEndpoint};SharedAccessSignature=sv=2022-11-02&ss=b&srt=co&sp=rwdl&se=2099-01-01T00:00:00Z&sig=c2ln";
+    public string HostStyleSasConnectionString => HostStyleSasConnectionStringSignedWith("c2ln");
+
+    public string HostStyleSasConnectionStringSignedWith(string signature) => $"BlobEndpoint={HostStyleBlobEndpoint};SharedAccessSignature={SasTokenSignedWith(signature)}";
+
+    public static string SasTokenSignedWith(string signature) => $"sv=2022-11-02&ss=b&srt=co&sp=rwdl&se=2099-01-01T00:00:00Z&sig={signature}";
 
     /// <summary>
     /// The request lines received, such as <c>HEAD /devstoreaccount1/c/a.csv HTTP/1.1</c>.

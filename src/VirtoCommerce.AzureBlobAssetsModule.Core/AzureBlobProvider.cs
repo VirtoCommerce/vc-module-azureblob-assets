@@ -749,6 +749,14 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         {
             ArgumentNullException.ThrowIfNull(inputUrl);
 
+            // An absolute url every operation refuses keeps its own query and fragment, so it stays refused. The base's
+            // query would replace the query that holds the name: "…/c/f/?1.csv", or the upload url
+            // "…/c/f/?sv=…&sig=…/a.csv", would become the url of the folder "f/", which a removal takes whole.
+            if (TryGetAbsoluteUri(inputUrl, out var absoluteUri) && PathEndsBeforeTheName(absoluteUri))
+            {
+                return absoluteUri.AbsoluteUri;
+            }
+
             return GetAbsoluteUri(GetPublicBaseUri(), EscapeQueryStartingASegment(inputUrl)).AbsoluteUri;
         }
 
@@ -1051,32 +1059,40 @@ namespace VirtoCommerce.AzureBlobAssetsModule.Core
         }
 
         /// <summary>
-        /// Refuses an absolute url whose path ends with a "/" right before a fragment, or before a query that is neither
-        /// a signature nor the public url's own. The path ends at the "#" or "?", so
-        /// <c>…/c/f/#1.csv</c> would be read as the folder <c>f/</c>, which a removal or a move would take whole, and
-        /// <c>…/c/#1.csv</c> as the container. <see cref="GetAbsoluteUrl"/> gave such a url for a name that starts with
-        /// a "#" or "?", and so did the upload response of vc-module-assets, so urls saved earlier may have this form.
-        /// A folder url listed on a SAS connection, or on a public url with a token, carries that query and is read as
-        /// before.
+        /// Refuses an absolute url whose path ends with a "/" right before a fragment, or before a query that is not the
+        /// query of a listed url. The path ends at the "#" or "?", so <c>…/c/f/#1.csv</c> would be read as the folder
+        /// <c>f/</c>, which a removal or a move would take whole, and <c>…/c/#1.csv</c> as the container.
+        /// <see cref="GetAbsoluteUrl"/> gave such a url for a name that starts with a "#" or "?", and so did the upload
+        /// response of vc-module-assets, so urls saved earlier may have this form. A folder url listed on a SAS
+        /// connection, or on a public url with a token, carries that query and is read as before.
         /// </summary>
         private void ThrowIfPathEndsBeforeTheName(Uri absoluteUri, string url)
         {
-            // Decoded, as the path is split: "…/c/f%2F#1.csv" is read as "f", which a move takes with the blobs under "f/"
-            if (!Uri.UnescapeDataString(absoluteUri.AbsolutePath).EndsWith(Delimiter[0]))
-            {
-                return;
-            }
-
-            if (absoluteUri.Fragment.Length > 0 || (absoluteUri.Query.Length > 0 && !IsQueryOfAListedUrl(absoluteUri.Query)))
+            if (PathEndsBeforeTheName(absoluteUri))
             {
                 throw new ArgumentException($"The url '{WithoutQuery(url)}' has a '#' or '?' right after a '/', where its path ends: a blob name that starts with one is written as %23 or %3F.", nameof(url));
             }
         }
 
-        // The token of a SAS connection, which the SDK appends to the service's url, is a signature as well
+        private bool PathEndsBeforeTheName(Uri absoluteUri)
+        {
+            // Decoded, as the path is split: "…/c/f%2F#1.csv" is read as "f", which a move takes with the blobs under "f/"
+            return Uri.UnescapeDataString(absoluteUri.AbsolutePath).EndsWith(Delimiter[0])
+                && (absoluteUri.Fragment.Length > 0 || (absoluteUri.Query.Length > 0 && !IsQueryOfAListedUrl(absoluteUri.Query)));
+        }
+
+        /// <summary>
+        /// The token of the SAS connection, which the SDK appends to the service's url, or the query of the public url,
+        /// as the listing gives a url, compared as they are; or another signature, such as a token the connection had
+        /// before. A signature in a url has its "/" encoded, so another query with one written out holds a name: the
+        /// Admin Shell of vc-module-assets appends a file name to a listed folder url,
+        /// <c>…/c/f/?sv=…&amp;sig=…/a.csv</c>, which names the folder.
+        /// </summary>
         private bool IsQueryOfAListedUrl(string query)
         {
-            return query == _publicBaseUri?.Query || query[1..].Split('&').Any(x => x.StartsWith("sig=", StringComparison.Ordinal));
+            return query == _blobServiceClient.Uri.Query
+                || query == _publicBaseUri?.Query
+                || (!query.Contains(Delimiter[0]) && query[1..].Split('&').Any(x => x.StartsWith("sig=", StringComparison.Ordinal)));
         }
 
         private static string[] GetOutlineFromRelativeUrl(string url)
